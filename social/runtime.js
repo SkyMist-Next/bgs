@@ -11,6 +11,7 @@ const { uint64, id } = require('./wire');
 const { WorldSessionLeases, sameWorld } = require('../realm/sessions');
 const { SocialSession } = require('./session');
 const { SocialError } = require('./errors');
+const { failureDetail } = require('../utils/failure-detail');
 const trusted = Symbol('authenticated world social route');
 // Graph caps include 200 notes/invitations and escaped UTF-8 text; an entire authorized
 // snapshot can exceed the single-frame limit. Individual wire frames remain capped separately.
@@ -982,7 +983,9 @@ class SocialRuntime {
             () => {
                 this.running = this.pulse()
                     .catch((error) => {
+                        // Sequelize stacks start with a bare "Error"; the code names the cause.
                         this.logger.warn('Social reconciliation deferred', {
+                            ...failureDetail(error),
                             error: error instanceof Error ? error.stack : String(error),
                         });
                     })

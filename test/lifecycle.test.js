@@ -315,3 +315,80 @@ test('fatal rejection during an existing graceful stop retains the failure exit 
     drain.resolve();
     assert.equal((await stopping).exitCode, 1);
 });
+
+function capturedLogger(f) {
+    const logs = [];
+    f.options.logger = {
+        info() {},
+        debug() {},
+        warn() {},
+        error: (...args) => logs.push(args),
+    };
+    return logs;
+}
+
+test('server failures log the error class and protocol code but never the message', async () => {
+    const f = fixture();
+    const logs = capturedLogger(f);
+    const server = new BaseServer(f.options);
+    await server.start();
+    const refused = Object.assign(
+        new Error(
+            'Channel closed by server: 403 (ACCESS-REFUSED) amqp://user:secret@broker/skymist-realms',
+        ),
+        { code: 403 },
+    );
+    const result = await server.stop(refused);
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(logs[0], [
+        'Server failure; shutting down',
+        { errorName: 'Error', code: 403 },
+    ]);
+    assert.doesNotMatch(JSON.stringify(logs), /secret|amqp:|ACCESS-REFUSED/);
+});
+
+test('unsafe error codes are omitted from failure logs', async () => {
+    const f = fixture();
+    const logs = capturedLogger(f);
+    const server = new BaseServer(f.options);
+    await server.start();
+    await server.stop(
+        Object.assign(new Error('x'), { code: 'amqp://user:secret@broker' }),
+    );
+    assert.deepEqual(logs[0], ['Server failure; shutting down', { errorName: 'Error' }]);
+});
+
+test('Sequelize failures log the wrapped driver code', async () => {
+    const f = fixture();
+    const logs = capturedLogger(f);
+    const server = new BaseServer(f.options);
+    await server.start();
+    const timeout = Object.assign(new Error('Lock wait timeout exceeded'), {
+        name: 'SequelizeDatabaseError',
+        original: { code: 'ER_LOCK_WAIT_TIMEOUT', errno: 1205 },
+    });
+    await server.stop(timeout);
+    assert.deepEqual(logs[0], [
+        'Server failure; shutting down',
+        { errorName: 'SequelizeDatabaseError', code: 'ER_LOCK_WAIT_TIMEOUT', errno: 1205 },
+    ]);
+});
+
+test('an unavailable SQL probe logs the pool counters that distinguish a starved pool', async () => {
+    const f = fixture({ monitorInterval: 5, probeTimeout: 5, probeCacheTime: 0 });
+    const logs = capturedLogger(f);
+    f.models.sequelize.connectionManager = {
+        pool: { size: 5, available: 0, using: 5, waiting: 3, maxSize: 5 },
+    };
+    const server = new BaseServer(f.options);
+    await server.start();
+    f.models.sequelize.authenticate = async () => {
+        throw new Error('acquire timed out');
+    };
+    assert.equal(await server.isReady(), false);
+    assert.deepEqual(logs[0], [
+        'MySQL dependency unavailable',
+        { pool: { size: 5, available: 0, using: 5, waiting: 3, maxSize: 5 } },
+    ]);
+    await server.stop('SIGTERM');
+});

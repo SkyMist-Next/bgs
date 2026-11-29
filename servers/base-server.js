@@ -2,6 +2,7 @@
 
 const { deadline } = require('../utils/deadline');
 const { dependencyProbe } = require('../utils/dependency-probe');
+const { failureDetail } = require('../utils/failure-detail');
 
 class BaseServer {
     constructor({
@@ -51,8 +52,24 @@ class BaseServer {
 
     record(error, label) {
         this.errors.push(error instanceof Error ? error : new Error(label));
-        // Dependency errors can contain connection URLs and credentials.
-        this.logger?.error(label);
+        // Only the error class and code: messages can contain connection URLs and credentials.
+        const detail = failureDetail(error);
+        if (Object.keys(detail).length) {
+            this.logger?.error(label, detail);
+        } else {
+            this.logger?.error(label);
+        }
+    }
+
+    // A probe that cannot get a pooled connection looks like a database outage; the pool's
+    // counters tell the two apart (all connections in use with waiters = starved pool).
+    sqlPoolDetail() {
+        const pool = this.dependencies.models?.sequelize?.connectionManager?.pool;
+        const counters = ['size', 'available', 'using', 'waiting', 'maxSize'];
+        if (!pool || !counters.every((key) => Number.isInteger(pool[key]))) {
+            return undefined;
+        }
+        return { pool: Object.fromEntries(counters.map((key) => [key, pool[key]])) };
     }
 
     async attempt(label, operation) {
@@ -334,7 +351,7 @@ class BaseServer {
         return Boolean(this.isServing());
     }
 
-    health(name, healthy) {
+    health(name, healthy, detail) {
         if (healthy) {
             if (this.unhealthySince.delete(name)) {
                 this.logger?.info(name + ' dependency recovered');
@@ -343,7 +360,11 @@ class BaseServer {
         }
         if (!this.unhealthySince.has(name)) {
             this.unhealthySince.set(name, Date.now());
-            this.logger?.error(name + ' dependency unavailable');
+            if (detail) {
+                this.logger?.error(name + ' dependency unavailable', detail);
+            } else {
+                this.logger?.error(name + ' dependency unavailable');
+            }
         }
         if (Date.now() - this.unhealthySince.get(name) >= this.recoveryTimeout) {
             void this.stop(new Error(name + ' recovery deadline exceeded'));
@@ -367,7 +388,7 @@ class BaseServer {
             if (!redis) {
                 this.dependencies.store.healthy = false;
             }
-            this.health('MySQL', sql);
+            this.health('MySQL', sql, sql ? undefined : this.sqlPoolDetail());
             this.health('Redis', redis && this.dependencies.store.healthy);
             if (this.requiresAmqp) {
                 this.health('RabbitMQ', this.brokerOpen && !this.brokerBlocked);
