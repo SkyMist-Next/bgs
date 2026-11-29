@@ -1,6 +1,7 @@
 'use strict';
 
 const { waitForDrain } = require('../utils/backpressure');
+const { failureDetail } = require('../utils/failure-detail');
 
 class Receiver {
     constructor(
@@ -153,7 +154,17 @@ class Receiver {
                 ) {
                     await waitForDrain(channel);
                 }
-                await context.afterReply?.();
+                try {
+                    await context.afterReply?.();
+                } catch (error) {
+                    // The reply is confirmed and the request is acked either way; post-reply work
+                    // (subscription activation, deferred reconciliation) is recoverable and must
+                    // not take the whole worker down.
+                    this.logger?.warn('Worker post-reply hook failed', {
+                        service: this.service.getServiceName(),
+                        ...failureDetail(error),
+                    });
+                }
             }
         } finally {
             // Retain at-most-once handling: a failed reply must not replay ticket creation.

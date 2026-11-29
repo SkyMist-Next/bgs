@@ -121,7 +121,10 @@ function setup(kind, operation = 'social.call') {
         amqpConnection: { createConfirmChannel: async () => channel },
         isAccepting: () => true,
         onFatal: () => events.push('fatal'),
-        logger: { info() {} },
+        logger: {
+            info() {},
+            warn: (...args) => (state.warnings ??= []).push(args),
+        },
         store: { healthy: true, setMetadata: async () => {} },
     };
     const receiver =
@@ -241,16 +244,22 @@ for (const kind of ['realm', 'worker']) {
         assert.equal(f.events.filter((event) => event === 'execute').length, 1);
     });
 
-    test(`${kind}: a failed post-confirmation activation cannot replay already executed social work`, async () => {
+    test(`${kind}: a failed post-confirmation activation is logged, cannot replay social work and keeps the worker`, async () => {
         const f = setup(kind);
         f.state.afterFailure = true;
         await f.receiver.start();
-        const pending = f.receiver.receive(f.message),
-            rejected = assert.rejects(pending, /Subscription activation failed/);
+        const pending = f.receiver.receive(f.message);
         await tick();
         f.state.confirm(null);
-        await rejected;
+        await pending;
         assert.deepEqual(f.events, ['execute', 'publish', 'afterReply', 'ack']);
+        assert.equal(f.events.includes('fatal'), false);
+        assert.equal(f.state.warnings.length, 1);
+        assert.match(f.state.warnings[0][0], /post-reply hook failed/);
+        assert.doesNotMatch(
+            JSON.stringify(f.state.warnings),
+            /Subscription activation failed/,
+        );
     });
 }
 

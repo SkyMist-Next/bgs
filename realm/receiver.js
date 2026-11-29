@@ -1,5 +1,6 @@
 'use strict';
 const { validate, Failure } = require('./contract');
+const { failureDetail } = require('../utils/failure-detail');
 const EXCHANGE = 'skymist.realm.rpc.v1';
 const QUEUE = 'skymist.realm.rpc.v1.requests';
 
@@ -10,6 +11,7 @@ class RealmReceiver {
             amqpConnection,
             isAccepting,
             onFatal,
+            logger,
             queue = QUEUE,
             routingKey = 'request',
         },
@@ -19,6 +21,7 @@ class RealmReceiver {
             amqpConnection,
             isAccepting,
             onFatal,
+            logger,
             queue,
             routingKey,
         });
@@ -130,7 +133,13 @@ class RealmReceiver {
             } finally {
                 clearTimeout(timer);
             } // Includes synchronous send/serialization failure.
-            await response.afterReply?.();
+            try {
+                await response.afterReply?.();
+            } catch (error) {
+                // Confirmed and acknowledged either way; recoverable social activation must not
+                // stop the worker (only social replies carry an afterReply hook).
+                this.logger?.warn('Realm post-reply hook failed', failureDetail(error));
+            }
             if (!liveSocial) {
                 this.channel.ack(message);
             }
