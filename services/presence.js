@@ -138,7 +138,47 @@ class PresenceService extends Service {
         if (target.game) {
             await session.selectGame(storedId(target.game.id));
             await session.subscribe('presence-owner', target.subject, '0', {}, {});
+            for (const subject of ['a:' + target.accountId, target.subject]) {
+                await this.claimStatus(session, { subject, accountId: target.accountId });
+            }
         }
+    }
+    // AFK and Busy belong to the client session that set them. The online-state
+    // reset in state() only runs when someone projects this presence, so a logout
+    // nobody observed kept the flag; the 15595 client republishes it only when its
+    // own flag changes, so the friend then showed as Away for the whole next
+    // session. A flag whose session is gone is cleared when a session takes
+    // ownership; a flag set by another live session of this account is kept.
+    async claimStatus(session, target) {
+        const row = await this.models.SocialPresenceState.findByPk(target.subject);
+        const values = row ? json(row.values) : {};
+        if (!values.afk && !values.dnd) {
+            return;
+        }
+        if (values.statusSession === session.sessionKey) {
+            return;
+        }
+        if (values.statusSession) {
+            const owner = await this.models.SocialSubscription.findOne({
+                where: {
+                    sessionKey: values.statusSession,
+                    kind: 'presence-owner',
+                    ready: true,
+                },
+                raw: true,
+            });
+            if (
+                owner &&
+        (await this.runtime.current(json(owner.route), target.accountId))
+            ) {
+                return;
+            }
+        }
+        await this.state(target, undefined, {
+            afk: false,
+            dnd: false,
+            statusSession: null,
+        });
     }
     async gameOnline(game) {
         if (blocked(game)) {
@@ -381,6 +421,9 @@ class PresenceService extends Service {
             } // Identity, online state and active character are server-owned.
         }
         await this.owned(session, target);
+        if ('afk' in changes || 'dnd' in changes) {
+            changes.statusSession = session.sessionKey;
+        }
         await this.state(target, undefined, changes);
         return 0;
     }

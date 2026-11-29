@@ -13,7 +13,9 @@ const A = '9007199254740993',
 const OBJ = '18446744073709551615';
 function fixture() {
     const rows = new Map(),
-        subscriptions = [];
+        subscriptions = [],
+        owners = [],
+        live = new Set();
     const owner = {
         accountId: A,
         sessionKey: 'a',
@@ -56,7 +58,16 @@ function fixture() {
             findByPk: async (id) => (id === G ? game : null),
             findAll: async (options) => (options.where.accountId === B ? [game] : []),
         },
-        SocialSubscription: { findAll: async () => [] },
+        SocialSubscription: {
+            findAll: async () => [],
+            findOne: async ({ where }) =>
+                owners.find(
+                    (row) =>
+                        row.sessionKey === where.sessionKey &&
+            row.kind === where.kind &&
+            row.ready === where.ready,
+                ) || null,
+        },
         SocialPresenceState: {
             findByPk: async (subject) => rows.get(subject),
             create: async (input) => {
@@ -103,7 +114,7 @@ function fixture() {
                     : null,
         },
         recipients: async () => [],
-        current: async () => null,
+        current: async (route) => (live.has(route.connectionId) ? {} : null),
     };
     const worldPresence = {
         session: async () => (control.online ? {} : null),
@@ -124,6 +135,8 @@ function fixture() {
         rows,
         subscriptions,
         projectors,
+        owners,
+        live,
     };
 }
 async function rpc(f, name, request) {
@@ -368,4 +381,43 @@ test('AFK and DND are session state and reset whenever online state changes', as
     assert.equal(values().dnd, false);
     await f.service.state(target, true, { dnd: true });
     assert.equal(values().dnd, true);
+});
+test('a new session clears AFK and Busy left by a session that is gone', async () => {
+    const f = fixture();
+    f.game.accountId = A;
+    const account = () => f.rows.get('a:' + A).values;
+    const own = () => rpc(f, 'Ownership', { entityId: f.game.entityId });
+    const away = () =>
+        rpc(f, 'Update', {
+            entityId: wire.account(A),
+            fieldOperation: [{ field: p.field(p.BN, 1, 7, { boolValue: true }) }],
+        });
+    // A flag stored before sessions were recorded, with no observed logout.
+    await f.service.state({ subject: 'a:' + A, accountId: A }, true, { afk: true });
+    await f.service.state({ subject: 'g:' + G, accountId: A }, true, { dnd: true });
+    assert.equal((await own()).status, 0);
+    assert.equal(account().afk, false);
+    assert.equal(f.rows.get('g:' + G).values.dnd, false);
+    assert.equal(account().online, true);
+    // The session that set the flag keeps it across its periodic resubscribes.
+    assert.equal((await away()).status, 0);
+    assert.equal(account().statusSession, 'a');
+    assert.equal((await own()).status, 0);
+    assert.equal(account().afk, true);
+    // Another session of the account keeps a flag whose session is still live.
+    f.owners.push({
+        sessionKey: 'a',
+        kind: 'presence-owner',
+        ready: true,
+        route: { type: 'connection', connectionId: 'a' },
+    });
+    f.live.add('a');
+    f.owner.sessionKey = 'b';
+    assert.equal((await own()).status, 0);
+    assert.equal(account().afk, true);
+    // Once that session is gone, the next session starts available.
+    f.live.delete('a');
+    assert.equal((await own()).status, 0);
+    assert.equal(account().afk, false);
+    assert.equal(account().statusSession, null);
 });
