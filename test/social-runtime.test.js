@@ -1563,6 +1563,35 @@ test('refresh waits for an in-flight subscription diff and cannot overwrite its 
     assert.equal(f.state.sent.length, 1);
 });
 
+test('expiry chooses rows unlocked and deletes them by id, keeping a row renewed in between', async (t) => {
+    const f = fixture(t);
+    const past = new Date(Date.now() - 1000);
+    f.addSubscription(undefined, { id: 'expired', expiresAt: past });
+    f.addSubscription(undefined, { id: 'renewed', expiresAt: past });
+    f.addSubscription(undefined, { id: 'fresh' });
+    const findAll = f.models.SocialSubscription.findAll;
+    f.models.SocialSubscription.findAll = async (query) => {
+        const found = await findAll(query);
+        // A reconciliation renews this row after the expiry scan chose it.
+        f.state.tables.SocialSubscription.get('renewed').expiresAt = new Date(
+            Date.now() + 300000,
+        );
+        return found;
+    };
+    assert.equal(await f.runtime.expire(100), 1);
+    assert.deepEqual(
+        [...f.state.tables.SocialSubscription.keys()].sort(),
+        ['fresh', 'renewed'],
+    );
+    const scan = f.state.queries.find(
+        (entry) => entry.name === 'SocialSubscription' && entry.query.where.expiresAt,
+    ).query;
+    assert.equal(scan.transaction, undefined);
+    assert.equal(scan.lock, undefined);
+    assert.deepEqual(scan.attributes, ['id']);
+    assert.equal(scan.limit, 100);
+});
+
 test('each reconciliation pulse runs every registered projector cleanup with a bounded batch', async (t) => {
     const f = fixture(t),
         cleaned = [];

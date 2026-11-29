@@ -950,9 +950,28 @@ class SocialRuntime {
             await this.reconcileRow(row.id);
         }
         this.cursor = rows.length === 20 ? rows.at(-1).id : '';
-        await this.models.SocialSubscription.destroy({
-            where: { expiresAt: { [Op.lt]: new Date() } },
-            limit: 100,
+        await this.expire(100);
+    }
+    // A ranged DELETE on expires_at locks that index before PRIMARY, the reverse of
+    // reconciliation's UPDATE of snapshot and expires_at by id, and the two deadlock. Choose
+    // the rows without locking, then delete them by primary key, re-checking expiry.
+    async expire(limit) {
+        const now = new Date();
+        const expired = await this.models.SocialSubscription.findAll({
+            where: { expiresAt: { [Op.lt]: now } },
+            attributes: ['id'],
+            order: [['expiresAt', 'ASC']],
+            limit,
+            raw: true,
+        });
+        if (!expired.length) {
+            return 0;
+        }
+        return this.models.SocialSubscription.destroy({
+            where: {
+                id: { [Op.in]: expired.map((row) => row.id) },
+                expiresAt: { [Op.lt]: now },
+            },
         });
     }
     schedule() {
