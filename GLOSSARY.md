@@ -12,13 +12,17 @@ Social relationships belong to Battle.net accounts and span the licenses, builds
 
 **Active character** — The character currently played by a game account in an authenticated world session.
 
-**Presence** — The current availability and activity of an account or game account, including its active character when one exists.
+**Presence** — The current availability and activity of an account or game account, including its active character when one exists. An account's last-online time is recorded when its offline state is first observed by reconciliation or a presence query, not when its session ends.
 
 **Whisper** — A private live message between Battle.net accounts.
 
 **Legacy conversation** — A live group available to 15595 clients, whose participants are selected game accounts. It is not a Legion group feature.
 
 **Social session** — The social participation of one client session or one world session. It owns that session's subscriptions, session blocks and live deliveries, survives temporary social outages, and ends when its client session or world session ends.
+
+**Subscription** — A social session's standing interest in one subject: an account's or game account's presence, its friends list, its block list, or a legacy conversation. It lapses five minutes after it was created or last reconciled, unless it is reconciled again.
+
+**Reconciliation** — Bringing a subscription up to date. The subscriber receives only the difference between the subject's current state and the last state confirmed delivered to it, and the subscription is renewed.
 
 **Session block** — A block made by one social session that lasts only as long as that session. It hides whispers and presence in both directions and counts toward the account's block limit.
 
