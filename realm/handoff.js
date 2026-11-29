@@ -8,7 +8,7 @@ const key = (request) =>
 
 async function issue(service, request, policy, transaction) {
     const args = request.arguments,
-        rows = await service.realmDirectory.rows();
+        rows = await service.realmDirectory.rows(transaction);
     const source = rows.find((row) => row.realm_uid === request.realm.realm_uid);
     const target = rows.find(
         (row) =>

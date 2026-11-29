@@ -16,8 +16,8 @@ class RealmService {
     constructor({ models, store, realmDirectory, clock = Date.now }) {
         Object.assign(this, { models, store, realmDirectory, clock });
     }
-    async authorizeRealm(request) {
-        const realm = (await this.realmDirectory.rows()).find(
+    async authorizeRealm(request, transaction) {
+        const realm = (await this.realmDirectory.rows(transaction)).find(
             (row) =>
                 row.realm_uid === request.realm.realm_uid &&
         row.namespace === request.realm.namespace,
@@ -129,7 +129,7 @@ class RealmService {
         if (!persistence && (blocked(game) || blocked(account))) {
             throw new Failure('ACCOUNT_UNAVAILABLE');
         }
-        const realm = await this.authorizeRealm(request);
+        const realm = await this.authorizeRealm(request, transaction);
         const security = await privilege(this.models, game.id, r.realm_uid, {
             transaction,
         });
@@ -461,7 +461,7 @@ class RealmService {
         return { reservation_id: reservationID, change_count: changes.length };
     }
     async recover(request, session, transaction) {
-        await this.authorizeRealm(request);
+        await this.authorizeRealm(request, transaction);
         const reservationID = request.arguments.reservation_id;
         const row = await this.models.GameAccountReservation.findOne({
             where: this.reservationWhere(request),
@@ -854,7 +854,7 @@ class RealmService {
                         const byRealm = new Map(
                             counts.map((row) => [row.realm_uid, Number(row.character_count)]),
                         );
-                        const items = (await this.realmDirectory.rows())
+                        const items = (await this.realmDirectory.rows(transaction))
                             .filter(
                                 (row) =>
                                     row.expansion === policy.expansion &&
