@@ -447,18 +447,23 @@ class SocialRuntime {
             }),
         );
     }
-    async sessionBlocked(sessionKey, otherAccountId) {
+    async sessionBlocked(sessionKey, otherAccountId, transaction) {
     // Session keys are internal authenticated identifiers, not Sequelize predicates.
         validateSessionKey(sessionKey);
         id(otherAccountId);
         const row = await this.models.SocialSessionBlock.findOne({
             where: { sessionKey, blockedAccountId: otherAccountId },
+            transaction,
             raw: true,
         });
         if (!row) {
             return false;
         }
-        const owner = await this.current(json(row.route), String(row.accountId));
+        const owner = await this.current(
+            json(row.route),
+            String(row.accountId),
+            transaction,
+        );
         return Boolean(owner && owner.sessionKey === sessionKey);
     }
     async sessionBlocks(owner) {
@@ -812,10 +817,11 @@ class SocialRuntime {
         }
         return sent;
     }
-    async recipients(accountId, kind) {
+    async recipients(accountId, kind, transaction) {
         const rows = await this.models.SocialSubscription.findAll({
             where: { accountId, kind, ready: true },
             limit: 65,
+            transaction,
             raw: true,
         });
         if (rows.length > 64) {
@@ -823,7 +829,7 @@ class SocialRuntime {
         }
         const result = [];
         for (const row of rows) {
-            if (await this.current(json(row.route), accountId)) {
+            if (await this.current(json(row.route), accountId, transaction)) {
                 result.push(row);
             }
         }

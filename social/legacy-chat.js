@@ -279,20 +279,23 @@ class LegacyChat {
         }
         fail('LEGACY_OPERATION_CONFLICT');
     }
-    async _owner(gameId, transaction) {
+    // Locked callbacks pass their transaction to every helper so all of their SQL stays on
+    // the one connection that holds the Account locks (ADR 0003).
+    async _owner(gameId, transaction, { lock = true } = {}) {
         return this.models.SocialLegacyOwner.findByPk(gameId, {
             transaction,
-            ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}),
+            ...(transaction && lock ? { lock: transaction.LOCK.UPDATE } : {}),
             raw: true,
         });
     }
-    async _live(row) {
+    async _live(row, transaction) {
         if (!row?.active) {
             return null;
         }
         const owner = await this.runtime.current(
             json(row.route),
             stored(row.accountId),
+            transaction,
         );
         return owner?.applicationVersion === 15595 &&
       owner.route?.type === 'connection' &&
@@ -311,7 +314,7 @@ class LegacyChat {
         ) {
             fail('LEGACY_STALE_SESSION');
         }
-        if (!(await this._live(row))) {
+        if (!(await this._live(row, transaction))) {
             fail('LEGACY_STALE_SESSION');
         }
         return row;
@@ -347,7 +350,7 @@ class LegacyChat {
             fail('LEGACY_BLOCKED');
         }
     }
-    async _sessionBlocks(participants) {
+    async _sessionBlocks(participants, transaction) {
         const parents = sorted(
             participants.map((member) => stored(member.accountId)),
         );
@@ -359,13 +362,21 @@ class LegacyChat {
                     continue;
                 }
                 checked.add(key);
-                if (await this.runtime.sessionBlocked(member.sessionKey, parent)) {
+                if (
+                    await this.runtime.sessionBlocked(
+                        member.sessionKey,
+                        parent,
+                        transaction,
+                    )
+                ) {
                     fail('LEGACY_BLOCKED');
                 }
             }
         }
     }
-    async _friends(actorId, targets) {
+    // The caller holds every participant's Account lock, so the graph read can share its
+    // transaction.
+    async _friends(actorId, targets, transaction) {
         for (const targetId of sorted(targets)) {
             if (actorId === targetId) {
                 fail('LEGACY_NOT_FRIENDS');
@@ -375,6 +386,7 @@ class LegacyChat {
                     actorId,
                     targetId,
                     'conversation',
+                    { transaction },
                 );
             } catch (error) {
                 if (error.code === 'BLOCKED') {
@@ -506,7 +518,7 @@ class LegacyChat {
                     fail('LEGACY_STALE_SESSION');
                 }
                 if (current?.active && current.sessionKey === actor.owner.sessionKey) {
-                    if (!(await this._live(current))) {
+                    if (!(await this._live(current, transaction))) {
                         fail('LEGACY_STALE_SESSION');
                     }
                     await this.models.SocialLegacyOwner.update(
@@ -595,7 +607,7 @@ class LegacyChat {
                                 fail('LEGACY_INVALID_INPUT');
                             }
                             const lease = await this._owner(targets[i], transaction);
-                            if (!(await this._live(lease))) {
+                            if (!(await this._live(lease, transaction))) {
                                 fail('LEGACY_OFFLINE');
                             }
                             leases.push(lease);
@@ -603,9 +615,10 @@ class LegacyChat {
                         await this._friends(
                             actor.owner.accountId,
                             leases.slice(1).map((lease) => stored(lease.accountId)),
+                            transaction,
                         );
                         await this._blocks(parents, transaction);
-                        await this._sessionBlocks(leases);
+                        await this._sessionBlocks(leases, transaction);
                         const group = this.uuid();
                         groupId(group);
                         await this.models.SocialLegacyGroup.create(
@@ -656,14 +669,16 @@ class LegacyChat {
                             fail('LEGACY_INVALID_INPUT');
                         }
                         const lease = await this._owner(target, transaction);
-                        if (!(await this._live(lease))) {
+                        if (!(await this._live(lease, transaction))) {
                             fail('LEGACY_OFFLINE');
                         }
-                        await this._friends(actor.owner.accountId, [
-                            stored(lease.accountId),
-                        ]);
+                        await this._friends(
+                            actor.owner.accountId,
+                            [stored(lease.accountId)],
+                            transaction,
+                        );
                         await this._blocks(parents, transaction);
-                        await this._sessionBlocks([...members, lease]);
+                        await this._sessionBlocks([...members, lease], transaction);
                         if (
                             members.some((member) => stored(member.gameAccountId) === target)
                         ) {
@@ -762,7 +777,10 @@ class LegacyChat {
             result.online = false;
             return result;
         }
-        const lease = await this._owner(stored(member.gameAccountId));
+        // A projection read: no owner lock, but on the caller's transaction and connection.
+        const lease = await this._owner(stored(member.gameAccountId), transaction, {
+            lock: false,
+        });
         if (
             member.sessionKey &&
       (!lease ||
@@ -772,12 +790,14 @@ class LegacyChat {
             result.online = false;
             return result;
         }
-        result.online = !blocked(game) && Boolean(await this._live(lease));
+        result.online =
+            !blocked(game) && Boolean(await this._live(lease, transaction));
         if (!result.online) {
             return result;
         }
         const published = await this.worldPresence.get(
             stored(member.gameAccountId),
+            transaction,
         );
         if (
             !published?.character ||
@@ -901,10 +921,11 @@ class LegacyChat {
         return frames;
     }
 
-    async _routes(lease) {
+    async _routes(lease, transaction) {
         const routes = await this.runtime.recipients(
             stored(lease.accountId),
             'legacy',
+            transaction,
         );
         return routes.filter(
             (row) =>
@@ -946,17 +967,17 @@ class LegacyChat {
                         !lease ||
             lease.sessionKey !== member.sessionKey ||
             counter(lease.generation) !== counter(member.generation) ||
-            !(await this._live(lease))
+            !(await this._live(lease, transaction))
                     ) {
                         fail('LEGACY_OFFLINE');
                     }
-                    const delivery = await this._routes(lease);
+                    const delivery = await this._routes(lease, transaction);
                     if (delivery.length !== 1) {
                         fail('LEGACY_OFFLINE');
                     }
                     routes.push(delivery[0]);
                 }
-                await this._sessionBlocks(members);
+                await this._sessionBlocks(members, transaction);
                 const operationId = actor.owner.operationId();
                 if (!/^[0-9a-f]{64}$/.test(operationId)) {
                     throw new Error('Invalid runtime operation ID');
@@ -997,16 +1018,22 @@ class LegacyChat {
                     transaction,
                 );
                 try {
+                    // Publication stays inside the member locks (ordering and the send claim);
+                    // its route checks share the transaction.
                     for (const route of routes) {
                         if (
-                            !(await this.runtime.notify(route, [
-                                frame('OnMessage', counter(route.objectId), {
-                                    groupId: group,
-                                    sender,
-                                    text: message,
-                                    messageId: operationId,
-                                }),
-                            ]))
+                            !(await this.runtime.notify(
+                                route,
+                                [
+                                    frame('OnMessage', counter(route.objectId), {
+                                        groupId: group,
+                                        sender,
+                                        text: message,
+                                        messageId: operationId,
+                                    }),
+                                ],
+                                transaction,
+                            ))
                         ) {
                             fail('LEGACY_SEND_UNCONFIRMED');
                         }
@@ -1067,7 +1094,7 @@ class LegacyChat {
                             current?.active &&
               current.sessionKey === row.sessionKey &&
               counter(current.generation) === counter(row.generation) &&
-              (blocked(currentGame) || !(await this._live(current)))
+              (blocked(currentGame) || !(await this._live(current, transaction)))
                         ) {
                             await this._end(current, groups, transaction);
                         }

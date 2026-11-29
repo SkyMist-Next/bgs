@@ -60,9 +60,10 @@ class WorldPresence {
             };
         });
     }
-    async get(gameAccountId) {
+    // A caller holding row locks passes its transaction for the realm process owner read.
+    async get(gameAccountId, transaction) {
         const [lease, raw] = await Promise.all([
-            this.leases.live(gameAccountId),
+            this.leases.live(gameAccountId, { transaction }),
             this.store.run((client) => client.get(key(gameAccountId))),
         ]);
         if (!lease || !raw) {
