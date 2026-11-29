@@ -7,7 +7,9 @@ class RealmDirectory {
         this.sql = models.sequelize;
         this.table = '`' + database + '`.`realmlist`';
     }
-    async rows() {
+    // A caller holding row locks passes its transaction: a second pooled connection while
+    // locks are held can wait on the very connections queued behind those locks (ADR 0003).
+    async rows(transaction) {
     // The operator owns this cross-database catalog. Sequelize v6's MySQL
     // schema mapping quotes schema.table as one identifier, so retain this
     // read-only query with a validated database name and fixed SQL.
@@ -16,7 +18,7 @@ class RealmDirectory {
                 'SELECT *, (online AND available_until > UTC_TIMESTAMP(6)) AS available FROM ' +
           this.table +
           ' ORDER BY region, battlegroup, realm_id LIMIT 4097',
-                { type: 'SELECT' },
+                { type: 'SELECT', transaction },
             )
             .then((rows) => {
                 if (rows.length > 4096) {

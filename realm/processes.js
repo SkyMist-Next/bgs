@@ -72,7 +72,7 @@ module.exports = async function processPermit(service, request) {
             permit = args;
         }
         // Recheck current selection after obtaining the SQL serialization fence.
-        const current = await service.authorizeRealm(request);
+        const current = await service.authorizeRealm(request, transaction);
         if (request.operation === 'process.claim' && !selected(current)) {
             throw new Failure('PROCESS_NOT_SELECTED');
         }
