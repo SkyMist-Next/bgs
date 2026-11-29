@@ -674,26 +674,24 @@ class SocialRuntime {
         }
         this.schedule();
     }
-    async notify(row, frames) {
+    // A caller holding row locks passes its transaction so these route checks stay on its connection.
+    async notify(row, frames, transaction) {
         if (this.stopping || this.channelFailed) {
             throw new Error('Social notification channel unavailable');
         }
         const route = json(row.route);
         const payloadLimit = route.type === 'world' ? 65536 : 262144;
-        if (
-            !(await this.current(route, String(row.accountId))) ||
-      !(await this.worldRouteCurrent(route, String(row.accountId)))
-        ) {
+        const live = async () =>
+            Boolean(await this.current(route, String(row.accountId), transaction)) &&
+            this.worldRouteCurrent(route, String(row.accountId), transaction);
+        if (!(await live())) {
             return false;
         }
         for (const frame of frames) {
             if (this.stopping || this.channelFailed) {
                 throw new Error('Social notification channel unavailable');
             }
-            if (
-                !(await this.current(route, String(row.accountId))) ||
-        !(await this.worldRouteCurrent(route, String(row.accountId)))
-            ) {
+            if (!(await live())) {
                 return false;
             }
             if (
@@ -831,45 +829,74 @@ class SocialRuntime {
         return result;
     }
     async reconcileRow(subscriptionId) {
-        return this.models.sequelize.transaction(async (transaction) => {
-            const row = await this.models.SocialSubscription.findOne({
-                where: { id: subscriptionId, ready: true },
-                transaction,
-                lock: transaction.LOCK.UPDATE,
-                skipLocked: true,
-                raw: true,
-            });
-            if (!row) {
-                return;
-            }
-            const owner = await this.current(json(row.route), String(row.accountId));
-            if (!owner) {
-                await this.models.SocialSubscription.destroy({
-                    where: { id: row.id },
-                    transaction,
-                });
-                return;
-            }
-            const projector = this.projectors.get(row.kind);
-            if (!projector) {
-                return;
-            }
-            const snapshot = await projector.snapshot(owner, {
+        // Compute with nothing locked. Projectors use their own connections and transactions
+        // (presence locks the subject's Account), so holding this row's lock across them let the
+        // row lock and an Account lock wait on each other through Node, where InnoDB cannot see
+        // the cycle, until innodb_lock_wait_timeout (ADR 0003).
+        const row = await this.models.SocialSubscription.findOne({
+            where: { id: subscriptionId, ready: true },
+            raw: true,
+        });
+        if (!row) {
+            return;
+        }
+        const route = json(row.route);
+        const owner = await this.current(route, String(row.accountId));
+        const projector = this.projectors.get(row.kind);
+        if (owner && !projector) {
+            return;
+        }
+        let snapshot;
+        if (owner) {
+            snapshot = await projector.snapshot(owner, {
                 ...row,
                 filter: json(row.filter),
             });
             if (Buffer.byteLength(JSON.stringify(snapshot)) > SNAPSHOT_BYTES) {
                 throw new Error('Social snapshot exceeds limit');
             }
-            const previous = json(row.snapshot);
+        }
+        // Claim on one connection: everything below runs on this transaction or is bounded I/O.
+        return this.models.sequelize.transaction(async (transaction) => {
+            const locked = await this.models.SocialSubscription.findOne({
+                where: { id: subscriptionId, ready: true },
+                transaction,
+                lock: transaction.LOCK.UPDATE,
+                skipLocked: true,
+                raw: true,
+            });
+            // Another replica owns the row, or its route or confirmed snapshot moved after the
+            // compute: a stale compute must not overwrite a newer delivery. The next pass recomputes.
+            if (
+                !locked ||
+                JSON.stringify(json(locked.route)) !== JSON.stringify(route) ||
+                JSON.stringify(json(locked.snapshot)) !==
+                    JSON.stringify(json(row.snapshot))
+            ) {
+                return;
+            }
+            if (
+                !owner &&
+                !(await this.current(route, String(locked.accountId), transaction))
+            ) {
+                await this.models.SocialSubscription.destroy({
+                    where: { id: locked.id },
+                    transaction,
+                });
+                return;
+            }
+            if (!owner) {
+                return;
+            }
+            const previous = json(locked.snapshot);
             if (JSON.stringify(previous) !== JSON.stringify(snapshot)) {
-                const frames = projector.diff(previous, snapshot, row);
+                const frames = projector.diff(previous, snapshot, locked);
                 if (frames.length > DIFF_FRAMES) {
                     throw new Error('Social snapshot event limit exceeded');
                 }
-                if (!(await this.notify(row, frames))) {
+                if (!(await this.notify(locked, frames, transaction))) {
                     await this.models.SocialSubscription.destroy({
-                        where: { id: row.id },
+                        where: { id: locked.id },
                         transaction,
                     });
                     return;
@@ -877,7 +904,7 @@ class SocialRuntime {
             }
             await this.models.SocialSubscription.update(
                 { snapshot, expiresAt: new Date(Date.now() + 300000) },
-                { where: { id: row.id }, transaction },
+                { where: { id: locked.id }, transaction },
             );
         });
     }

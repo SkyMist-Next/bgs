@@ -114,6 +114,7 @@ function fixture(t, extra = {}) {
         ipError: null,
         outboxError: null,
         onSend: null,
+        confirmGate: null,
         publicationError: null,
     };
     function matches(row, where = {}) {
@@ -370,7 +371,12 @@ function fixture(t, extra = {}) {
         value.sendToQueue = (queue, payload, options, confirm) => {
             state.sent.push({ kind, queue, payload, options });
             state.onSend?.();
-            confirm(state.publicationError);
+            if (state.confirmGate) {
+                // Holds the broker confirmation, and with it the claimed subscription row.
+                state.confirmGate.then(() => confirm(state.publicationError));
+            } else {
+                confirm(state.publicationError);
+            }
             return true;
         };
         value.close = async () => {};
@@ -624,36 +630,174 @@ test('privacy changes are projected without a graph revision change and confirme
     );
 });
 
-test('two replicas serialize subscription diffs and do not resend an already confirmed snapshot', async (t) => {
-    const f = fixture(t),
-        replica = new SocialRuntime(f.dependencies);
+function gate() {
+    let open;
+    const opened = new Promise((resolve) => {
+        open = resolve;
+    });
+    return { opened, open };
+}
+
+function replicaOf(f) {
+    const replica = new SocialRuntime(f.dependencies);
     replica.channel = f.runtime.channel;
     replica.realmChannel = f.runtime.realmChannel;
+    return replica;
+}
+
+test('two replicas serialize subscription diffs and do not resend an already confirmed snapshot', async (t) => {
+    const f = fixture(t),
+        replica = replicaOf(f);
     const row = f.addSubscription();
-    let enter, release;
-    const entered = new Promise((resolve) => {
-        enter = resolve;
-    });
-    const paused = new Promise((resolve) => {
-        release = resolve;
-    });
     const projection = {
-        snapshot: async () => {
-            enter();
-            await paused;
-            return { value: 'new' };
-        },
+        snapshot: async () => ({ value: 'new' }),
         diff: () => [frame('new')],
     };
     f.runtime.register('test', projection);
     replica.register('test', projection);
-    const first = f.runtime.reconcileRow(row.id);
-    await entered;
-    await replica.reconcileRow(row.id); // SKIP LOCKED: another replica owns this subscription.
-    release();
-    await first;
+    const confirmed = gate();
+    f.state.confirmGate = confirmed.opened;
+    f.state.onSend = () => {
+        f.state.onSend = null;
+        // SKIP LOCKED: the first replica owns this subscription until its delivery is confirmed.
+        void replica
+            .reconcileRow(row.id)
+            .then(() => confirmed.open(), confirmed.open);
+    };
+    await f.runtime.reconcileRow(row.id);
+    f.state.confirmGate = null;
     await replica.reconcileRow(row.id);
     assert.equal(f.state.sent.length, 1);
+    assert.deepEqual(f.state.tables.SocialSubscription.get(row.id).snapshot, {
+        value: 'new',
+    });
+});
+
+test('a stale compute never overwrites a newer delivery from another replica', async (t) => {
+    const f = fixture(t),
+        replica = replicaOf(f);
+    const row = f.addSubscription();
+    const paused = gate(),
+        entered = gate();
+    let presence = 'offline';
+    f.runtime.register('test', {
+        snapshot: async () => {
+            const value = presence;
+            entered.open();
+            await paused.opened;
+            return { value };
+        },
+        diff: (before, after) => [frame(after.value)],
+    });
+    replica.register('test', {
+        snapshot: async () => ({ value: presence }),
+        diff: (before, after) => [frame(after.value)],
+    });
+    const stale = f.runtime.reconcileRow(row.id);
+    await entered.opened;
+    presence = 'online';
+    await replica.reconcileRow(row.id);
+    paused.open();
+    await stale;
+    assert.deepEqual(
+        f.state.sent.map((sent) => sent.payload.toString()),
+        ['online'],
+    );
+    assert.deepEqual(f.state.tables.SocialSubscription.get(row.id).snapshot, {
+        value: 'online',
+    });
+});
+
+test('a projection that locks the subject Account does not cycle with Unsubscribe holding it', async (t) => {
+    const f = fixture(t),
+        row = f.addSubscription();
+    const owner = await f.owner();
+    let unsubscribing;
+    f.runtime.register('test', {
+        // Mirrors the presence projector: its state write locks the subject's Account in a
+        // separate transaction, while Unsubscribe locks that Account and then this row.
+        snapshot: async () => {
+            unsubscribing = f.runtime.unsubscribe(owner, 'test');
+            await new Promise(setImmediate);
+            await f.models.sequelize.transaction((transaction) =>
+                f.models.Account.findByPk(A, {
+                    transaction,
+                    lock: transaction.LOCK.UPDATE,
+                }),
+            );
+            return { value: 'new' };
+        },
+        diff: () => [frame('new')],
+    });
+    let timer;
+    const cycle = new Promise((resolve, reject) => {
+        timer = setTimeout(
+            () => reject(new Error('reconcileRow and Unsubscribe wait on each other')),
+            1000,
+        );
+    });
+    try {
+        await Promise.race([f.runtime.reconcileRow(row.id), cycle]);
+        await unsubscribing;
+    } finally {
+        clearTimeout(timer);
+    }
+    assert.equal(f.state.tables.SocialSubscription.has(row.id), false);
+    assert.equal(f.state.sent.length, 0);
+});
+
+test('a route refresh during projection makes the stale compute skip delivery to the old route', async (t) => {
+    const f = fixture(t),
+        row = f.addSubscription(f.worldRoute, { kind: 'friends' });
+    const paused = gate(),
+        entered = gate();
+    f.runtime.register('friends', {
+        snapshot: async () => {
+            entered.open();
+            await paused.opened;
+            return { value: 'new' };
+        },
+        diff: () => [frame('new')],
+    });
+    const diff = f.runtime.reconcileRow(row.id);
+    await entered.opened;
+    // Nothing is locked while projecting, so the refresh completes first.
+    await f.runtime.refreshWorldRoute(
+        { ...f.state.world, routeEpoch: '2' },
+        'queue-new',
+    );
+    paused.open();
+    await diff;
+    assert.equal(f.state.sent.length, 0);
+    assert.deepEqual(f.state.tables.SocialSubscription.get(row.id).snapshot, {
+        value: 'old',
+    });
+    await f.runtime.reconcileRow(row.id);
+    assert.deepEqual(
+        f.state.sent.map((sent) => sent.queue),
+        ['queue-new'],
+    );
+});
+
+test('reconcile claim route checks run on the claiming transaction', async (t) => {
+    const f = fixture(t),
+        row = f.addSubscription();
+    f.runtime.register('test', {
+        snapshot: async () => ({ value: 'new' }),
+        diff: () => [frame('new')],
+    });
+    const calls = [];
+    const current = f.runtime.current.bind(f.runtime);
+    f.runtime.current = (route, accountId, transaction) => {
+        calls.push(transaction);
+        return current(route, accountId, transaction);
+    };
+    await f.runtime.reconcileRow(row.id);
+    assert.equal(f.state.sent.length, 1);
+    // The compute check runs unlocked; every delivery check reuses the claim's transaction.
+    assert.equal(calls[0], undefined);
+    assert.ok(calls.length > 1);
+    assert.ok(calls.slice(1).every((transaction) => transaction?.LOCK));
 });
 
 test('session lost during projection removes the subscription instead of recording undelivered state', async (t) => {
