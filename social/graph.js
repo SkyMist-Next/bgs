@@ -668,7 +668,7 @@ class SocialGraph {
         );
     }
 
-    async _read(actorId, targetId, read) {
+    async _read(actorId, targetId, read, outer) {
         id(actorId);
         if (targetId !== undefined) {
             id(targetId);
@@ -676,20 +676,24 @@ class SocialGraph {
                 fail('SELF_TARGET');
             }
         }
+        const ids = targetId === undefined ? [actorId] : [actorId, targetId];
+        // A caller holding both Account locks reads on its own transaction: graph mutations
+        // lock both Accounts too, so the graph cannot change mid-read, and a second pooled
+        // connection while locks are held can wait behind those locks (ADR 0003).
+        if (outer) {
+            return read(outer, await this._accounts(ids, outer));
+        }
         // All fields and revision come from the same database snapshot, including profile opt-in.
         return this.sequelize.transaction(
             { isolationLevel: Transaction.ISOLATION_LEVELS.REPEATABLE_READ },
             async (transaction) => {
-                const accounts = await this._accounts(
-                    targetId === undefined ? [actorId] : [actorId, targetId],
-                    transaction,
-                );
+                const accounts = await this._accounts(ids, transaction);
                 return read(transaction, accounts);
             },
         );
     }
 
-    async access(actorId, targetId) {
+    async access(actorId, targetId, { transaction: outer } = {}) {
         return this._read(actorId, targetId, async (transaction, accounts) => {
             const blocked = await this._blocked(actorId, targetId, transaction);
             const friend = blocked
@@ -708,10 +712,10 @@ class SocialGraph {
           realNames(accounts.get(actorId), accounts.get(targetId), friend.kind),
                 ),
             };
-        });
+        }, outer);
     }
 
-    async assertAccess(actorId, targetId, action) {
+    async assertAccess(actorId, targetId, action, options) {
         const field = {
             whisper: 'canWhisper',
             presence: 'canSubscribePresence',
@@ -720,7 +724,7 @@ class SocialGraph {
         if (!field) {
             fail('INVALID_ACCESS_ACTION');
         }
-        const access = await this.access(actorId, targetId);
+        const access = await this.access(actorId, targetId, options);
         if (!access[field]) {
             fail(access.blocked ? 'BLOCKED' : 'NOT_FRIENDS');
         }

@@ -773,3 +773,27 @@ test('self projection discloses the own real name only while opted in, and never
         error('ACCOUNT_NOT_FOUND'),
     );
 });
+
+test('an access check given the caller transaction reads on it instead of opening another', async (t) => {
+    const f = await setup(t);
+    const { graph } = f;
+    await friends(graph);
+    const transaction = f.sequelize.transaction;
+    let opened = 0;
+    f.sequelize.transaction = (...args) => {
+        ++opened;
+        return transaction(...args);
+    };
+    await f.sequelize.transaction(async (outer) => {
+        for (const id of [A, B]) {
+            await f.Account.findByPk(id, { transaction: outer, lock: outer.LOCK.UPDATE });
+        }
+        const access = await graph.assertAccess(A, B, 'conversation', {
+            transaction: outer,
+        });
+        assert.equal(access.friends, true);
+    });
+    assert.equal(opened, 1, 'no second transaction (and pooled connection) under the locks');
+    assert.equal((await graph.assertAccess(A, B, 'conversation')).friends, true);
+    assert.equal(opened, 2);
+});

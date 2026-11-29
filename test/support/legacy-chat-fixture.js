@@ -214,8 +214,17 @@ function fixture() {
             done();
         }
     };
+    // Dependency calls made while a transaction is open, and the transaction each was given:
+    // anything else would run on a second pooled connection while locks are held.
+    const transactionCalls = [];
+    const within = (method, passed) => {
+        if (activeTransaction) {
+            transactionCalls.push({ method, held: activeTransaction, passed });
+        }
+    };
     const worldPresence = {
-        async get(gameId) {
+        async get(gameId, transaction) {
+            within('worldPresence.get', transaction);
             return characters.get(gameId) || null;
         },
     };
@@ -274,23 +283,28 @@ function fixture() {
                 }),
             });
         },
-        async current(route, accountId) {
+        async current(route, accountId, transaction) {
+            within('runtime.current', transaction);
             if (this.currentFailure) {
                 throw new Error('Redis temporarily unavailable');
             }
             const owner = sessions.get(route.connectionId);
             return owner?.accountId === accountId ? owner : null;
         },
-        async sessionBlocked(sessionKey, otherAccountId) {
+        async sessionBlocked(sessionKey, otherAccountId, transaction) {
+            within('runtime.sessionBlocked', transaction);
             return sessionBlocks.has(sessionKey + ':' + otherAccountId);
         },
-        async recipients(accountId, kind) {
+        async recipients(accountId, kind, transaction) {
+            within('runtime.recipients', transaction);
             return models.SocialSubscription.findAll({
                 where: { accountId, kind, ready: true },
+                transaction,
                 raw: true,
             });
         },
-        async notify(row, values) {
+        async notify(row, values, transaction) {
+            within('runtime.notify', transaction);
             if (this.notificationFailure) {
                 throw new Error('Publication confirmation lost');
             }
@@ -300,7 +314,8 @@ function fixture() {
             return true;
         },
         graph: {
-            async assertAccess(a, b) {
+            async assertAccess(a, b, action, options) {
+                within('graph.assertAccess', options?.transaction);
                 assert.ok(
                     activeTransaction?.locked.has(a) && activeTransaction.locked.has(b),
                     'friend policy follows canonical parent locks',
@@ -343,6 +358,7 @@ function fixture() {
         runtime,
         chat,
         locks,
+        transactionCalls,
         policyReads,
         sessions,
         sessionBlocks,

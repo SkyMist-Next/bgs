@@ -717,3 +717,36 @@ test('participating session blocks gate group admission and sends without ending
     await f.chat.send(f.context(f.a, { groupId: created.id, text: 'allowed' }));
     assert.equal(f.frames.length, 3);
 });
+
+test('locked work runs every dependency read on the transaction holding the parent locks', async (t) => {
+    // A second pooled connection while Account locks are held can wait behind those very
+    // locks, which InnoDB cannot see as a deadlock (ADR 0003).
+    const f = await setup(t);
+    const created = await group(f),
+        d = await f.game('9007199254741099', '9007199254741097');
+    await f.subscribe(d);
+    f.friend(A, d.accountId);
+    await f.chat.invite(
+        f.context(f.a, { groupId: created.id, target: entity(d.game) }),
+    );
+    await f.chat.send(f.context(f.a, { groupId: created.id, text: 'hello' }));
+    f.sessions.delete(f.c.owner.connectionId);
+    await f.chat.cleanup();
+    const methods = new Set(f.transactionCalls.map((call) => call.method));
+    for (const method of [
+        'runtime.current',
+        'runtime.sessionBlocked',
+        'runtime.recipients',
+        'runtime.notify',
+        'graph.assertAccess',
+        'worldPresence.get',
+    ]) {
+        assert.ok(methods.has(method), method + ' ran under a held transaction');
+    }
+    const strays = f.transactionCalls.filter((call) => call.passed !== call.held);
+    assert.deepEqual(
+        strays.map((call) => call.method),
+        [],
+        'every call under a held transaction receives that transaction',
+    );
+});
