@@ -141,9 +141,14 @@ the harness/image behavior.
 
 The initial host run emitted one `Social reconciliation deferred` warning; the
 Minikube run emitted two during the invitation stage. Reconciliation subsequently
-completed, and every callback assertion and outbox-drain check passed. The logs
-do not include the underlying exception, so transaction contention is not a
-confirmed cause.
+completed, and every callback assertion and outbox-drain check passed. Those
+logs did not include the underlying exception. The 2026-11-29 production capture
+later confirmed lock contention as a cause of deferrals: reconcileRow held a
+subscription row lock while the presence snapshot locked an Account on another
+connection, and pulse expiry deadlocked with reconcile updates. Both are fixed
+under [ADR 0003](adr/0003-locked-transactions-use-one-connection.md). The
+warning now logs the error class and its SQL code (`ER_LOCK_WAIT_TIMEOUT`,
+`ER_LOCK_DEADLOCK`), never the message.
 
 Offline fixture checks and full BGS ESLint passed before the image build.
 Minikube acceptance here covers the packaged harness and real dependencies in a
