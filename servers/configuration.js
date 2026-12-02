@@ -1,5 +1,15 @@
 'use strict';
 
+// The frontend's PROXY v2 settings. The file lists trusted proxy networks and is
+// reloaded while the frontend runs; the JSON list is fixed at startup.
+function proxyConfiguration(env = process.env) {
+    return {
+        proxyProtocol: env.BGS_PROXY_PROTOCOL === 'v2',
+        trustedProxyCIDRs: JSON.parse(env.BGS_TRUSTED_PROXY_CIDRS || '[]'),
+        trustedProxyCIDRsFile: env.BGS_TRUSTED_PROXY_CIDRS_FILE || undefined,
+    };
+}
+
 function configuration(kind, env = process.env) {
     if (
         env.BGS_IP_BANS_ENABLED !== undefined &&
@@ -16,8 +26,7 @@ function configuration(kind, env = process.env) {
         env,
         environment: env.NODE_ENV,
         database,
-        proxyProtocol: env.BGS_PROXY_PROTOCOL === 'v2',
-        trustedProxyCIDRs: JSON.parse(env.BGS_TRUSTED_PROXY_CIDRS || '[]'),
+        ...proxyConfiguration(env),
         trustedHttpProxyCIDRs: JSON.parse(env.BGS_TRUSTED_HTTP_PROXY_CIDRS || '[]'),
         port: Number(
             env.BGS_PORT ||
@@ -51,4 +60,4 @@ function logger() {
     return require('../utils/logger')(require('../config/winston.json'));
 }
 
-module.exports = { configuration, logger };
+module.exports = { configuration, proxyConfiguration, logger };
