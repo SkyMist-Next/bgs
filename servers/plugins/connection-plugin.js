@@ -53,11 +53,23 @@ class ConnectionPlugin {
             if (!context.tlsOptions) {
                 throw new Error('PROXY mode requires frontend TLS');
             }
-            return require('../../utils/proxy-v2').proxyServer(
+            // The frontend owns the reloader: only its listener takes PROXY headers.
+            const { TrustedRanges } = require('../../utils/trusted-ranges');
+            this.trustedRanges = new TrustedRanges(this.config, context.logger);
+            context.signal.addEventListener(
+                'abort',
+                () => this.trustedRanges.stop(),
+                { once: true },
+            );
+            const ranges = await this.trustedRanges.initialize();
+            context.signal.throwIfAborted();
+            const server = require('../../utils/proxy-v2').proxyServer(
                 context.tlsOptions,
-                this.config.trustedProxyCIDRs,
+                ranges,
                 accept,
             );
+            this.trustedRanges.start(server);
+            return server;
         }
         return (this.config.tlsEnabled ?? this.config.environment === 'development')
             ? require('node:tls').createServer(context.tlsOptions, accept)

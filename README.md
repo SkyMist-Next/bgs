@@ -669,19 +669,34 @@ privilege and the actual socket address through BGS before entering the world.
 Its remaining gameplay and startup integration is tracked in
 `../operator/LEGION-INTEGRATION.md`; it is not yet an operator-ready core.
 
-Frontend `BGS_PROXY_PROTOCOL=v2` requires nonempty `BGS_TRUSTED_PROXY_CIDRS` (JSON
-CIDR array) and TLS. It consumes a bounded PROXY v2 header before the TLS
-handshake, with a three-second header timeout and 128 pending-header limit.
-Only trusted peers may supply it; missing/malformed/LOCAL/UDP headers fail closed.
+Behind Gcore Edge Proxy, which opens its own TCP connections to the frontend,
+run the frontend with `BGS_PROXY_PROTOCOL=v2` and TLS. Gcore sends a PROXY v2
+header with the client's address before the TLS handshake; the frontend
+consumes it with a three-second header timeout and a 128 pending-header limit.
+Only peers in a trusted proxy network may connect at all, and they must send
+the header: missing, malformed, LOCAL and UDP headers close the connection.
 Fragmented headers and coalesced TLS bytes are preserved. TLS credential reload
-continues through the existing `setSecureContext` path. Direct mode is available
-for isolated tests; the chart defaults to direct TLS and enables v2 only with `gateway.proxyProtocol: v2`.
+continues through the existing `setSecureContext` path.
+
+The trusted proxy networks are the union of two sources:
+
+- `BGS_TRUSTED_PROXY_CIDRS`: a JSON array of CIDRs, read at startup.
+- `BGS_TRUSTED_PROXY_CIDRS_FILE`: a UTF-8 file with one IPv4 or IPv6 CIDR per
+  line; blank lines and `#` comments are ignored. The frontend rereads it every
+  30 seconds and applies a changed list to the next accepted connection;
+  established connections are not rechecked. A missing, empty or invalid file
+  keeps the last good list and logs one error until a read succeeds again. The
+  chart mounts the operator's `skymist-trusted-proxy-networks` ConfigMap here.
+
+The frontend refuses to start in v2 mode when both sources are empty or
+unreadable. Direct mode is available for isolated tests; the chart defaults to
+direct TLS and enables v2 only with `publicService.proxyProtocol: v2`.
 
 REST enforces IP bans against the frontend address stored in the login ticket,
 not its HTTPS peer or forwarding headers. Missing or invalid ticket addresses
 fail authentication closed when enforcement is enabled. The chart keeps HTTP
-proxy trust disabled. Optional PROXY v2 mode requires only frontend trusted-peer
-CIDRs and its existing Envoy Gateway resources and ingress restrictions.
+proxy trust disabled. PROXY v2 applies only to the frontend; REST takes
+no proxy header.
 Login URLs/tickets and credential payloads are excluded from access logs.
 
 See [standalone administration](../skymist-admin/README.md), its

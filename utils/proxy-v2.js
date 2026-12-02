@@ -2,6 +2,7 @@
 const net = require('node:net');
 const tls = require('node:tls');
 const { canonicalIP, trustedPeer } = require('./admin-state');
+const { validateRanges } = require('./trusted-ranges');
 const SIGNATURE = Buffer.from('0d0a0d0a000d0a515549540a', 'hex');
 
 function parse(buffer) {
@@ -54,16 +55,22 @@ function parse(buffer) {
     };
 }
 
+function trustedRanges(ranges) {
+    if (!ranges?.length) {
+        throw new Error('PROXY mode requires trusted peer CIDRs');
+    }
+    return validateRanges(ranges);
+}
+
 function proxyServer(
     options,
     ranges,
     accept,
     { timeout = 3000, maximum = 128 } = {},
 ) {
-    if (!ranges?.length) {
-        throw new Error('PROXY mode requires trusted peer CIDRs');
-    }
-    ranges.forEach((range) => require('ipaddr.js').parseCIDR(range));
+    // Each connection reads the current list, so setTrustedRanges() applies to
+    // the next accepted peer without touching established connections.
+    let trusted = trustedRanges(ranges);
     // Feed the original socket to a real TLS server after consuming only the PROXY
     // frame. This retains Node's handshake timeout and setSecureContext reload path.
     const secure = tls.createServer(
@@ -73,7 +80,7 @@ function proxyServer(
     secure.on('tlsClientError', () => {});
     let pending = 0;
     const server = net.createServer((socket) => {
-        if (pending >= maximum || !trustedPeer(socket.remoteAddress, ranges)) {
+        if (pending >= maximum || !trustedPeer(socket.remoteAddress, trusted)) {
             socket.destroy();
             return;
         }
@@ -110,6 +117,9 @@ function proxyServer(
         socket.once('close', cleanup);
     });
     server.setSecureContext = (options) => secure.setSecureContext(options);
+    server.setTrustedRanges = (list) => {
+        trusted = trustedRanges(list);
+    };
     return server;
 }
 module.exports = { parse, proxyServer, SIGNATURE };
