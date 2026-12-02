@@ -28,7 +28,11 @@ Social relationships belong to Battle.net accounts and span the licenses, builds
 
 **World session lease** — The exclusive, expiring claim a realm process holds on one game account's authenticated world session. Its world identity is the session incarnation (session, generation and realm process). It fences gameplay and social publication; a malformed lease is never live.
 
-**Client session** — The authenticated identity of one BGS client connection: Battle.net account, peer address, authentication proof, client build and at most one selected game account. It expires five minutes after last use. Its build decides which game accounts are eligible: 15595 uses Cataclysm licenses and 26972 uses Legion licenses.
+**Client session** — The authenticated identity of one BGS client connection: Battle.net account, peer address, authentication proof, client build and at most one selected game account. The peer address is the client's own address, taken from the TCP peer or from a proxy header sent by a trusted proxy network, never the proxy's address; IP bans match it. It expires five minutes after last use. Its build decides which game accounts are eligible: 15595 uses Cataclysm licenses and 26972 uses Legion licenses.
+
+**Proxy header** — The record a trusted proxy network sends at the start of a client connection, naming the client's own address. A connection from a trusted proxy network without a valid one is closed.
+
+**Trusted proxy network** — An address range of proxies, such as Gcore Edge Proxy's edge servers, that may state a client's address in a proxy header. When client connections arrive through such a proxy, they are accepted only from these ranges.
 
 **Realm-list ticket** — A five-minute ticket that binds one client session and game account to a realm-list view and that build's join rules.
 
