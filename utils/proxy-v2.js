@@ -101,6 +101,10 @@ function proxyServer(
                 if (!header) {
                     return;
                 }
+                // Stop reading here before the TLS server takes the socket over.
+                // Do not resume it afterwards: the TLSSocket reads from the same
+                // handle, and on Node 26 a resumed raw socket consumes the
+                // ClientHello itself, so the handshake never starts.
                 socket.pause();
                 cleanup();
                 socket.verifiedAddress = header.address;
@@ -108,7 +112,6 @@ function proxyServer(
                     socket.unshift(header.remaining);
                 }
                 secure.emit('connection', socket);
-                socket.resume();
             } catch {
                 socket.destroy();
             }
