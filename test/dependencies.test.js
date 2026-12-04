@@ -282,6 +282,20 @@ function socket() {
     });
 }
 
+test('the new-connection log names the client, not the edge proxy', () => {
+    const state = group('101');
+    const service = new ConnectionService(state);
+    const client = socket();
+    client.remoteAddress = '92.223.124.34';
+    client.verifiedAddress = '203.0.113.7';
+    service.onNewConnection(client);
+    const line = state.logs.find(([, value]) =>
+        String(value).startsWith('Received new connection from: '),
+    );
+    assert.equal(line?.[1], 'Received new connection from: 203.0.113.7');
+    assert.equal(service.connections[0].identity.address, '203.0.113.7');
+});
+
 test('TCP callbacks and connection draining stay with the owning service', async () => {
     const groups = [group('101'), group('202')];
     const services = groups.map((state) => new ConnectionService(state));
