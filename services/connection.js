@@ -191,7 +191,12 @@ class ConnectionService extends Service {
     }
 
     onNewConnection(socket) {
-        this.logger.debug('Received new connection from: ' + socket.remoteAddress);
+        // Behind the edge proxy the TCP peer is the proxy; the admission plugin
+        // stores the client address from the PROXY header in verifiedAddress.
+        this.logger.debug(
+            'Received new connection from: ' +
+                (socket.verifiedAddress || socket.remoteAddress),
+        );
 
         if (this.stopping || !this.isAccepting()) {
             socket.destroy();
