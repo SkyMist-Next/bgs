@@ -57,7 +57,7 @@ const STATEMENTS = [
             THEN LEFT(JSON_VALUE(o.options, '$.mute_reason'), 1024) END END AS reason
         FROM game_account_options o) m
     JOIN game_accounts g ON g.id = m.game_account_id
-    WHERE m.mute_until > UNIX_TIMESTAMP() AND m.mute_until <= 253402300799
+    WHERE m.mute_until > UNIX_TIMESTAMP() AND m.mute_until <= 4294967295
         AND NOT EXISTS (SELECT 1 FROM sanctions s WHERE s.kind = 'mute'
             AND s.game_account_id = g.id AND ${ACTIVE})
     ORDER BY g.id`,
@@ -191,7 +191,8 @@ async function importFixture(t, timezone) {
         await insertOptions(db, id, { mute_reason: `mute ${id}`, mute_until: now + 900 });
     }
     await insertOptions(db, 34, `{"mute_until": ${now + 600}.5}`); // A double.
-    await insertOptions(db, 35, { mute_until: 253402300799 }); // The last DATETIME second.
+    // 27 has 4294967295, the last second admin treats as a mute in force.
+    await insertOptions(db, 35, { mute_until: 4294967296 }); // Past the 32-bit range.
     await insertOptions(db, 36, { mute_until: 253402300800 }); // Past the DATETIME range.
     await insertOptions(db, 37, '{"mute_until": 99999999999999999999}'); // Past BIGINT.
     await insertOptions(db, 38, { mute_reason: long, mute_until: now + 600 }); // Cut to 1024.
@@ -343,11 +344,6 @@ async function importFixture(t, timezone) {
                 expires_at: utc((now + 900) * 1000),
             }),
         ),
-        expected('mute', {
-            account_id: '5',
-            game_account_id: '35',
-            expires_at: '9999-12-31 23:59:59.000',
-        }),
         expected('mute', {
             account_id: '5',
             game_account_id: '38',
