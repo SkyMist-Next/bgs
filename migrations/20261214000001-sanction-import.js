@@ -58,7 +58,10 @@ const IMPORTS = [
             AND NOT EXISTS (SELECT 1 FROM sanctions s WHERE s.kind = 'ip-ban'
                 AND s.address = i.address AND ${ACTIVE})
         ORDER BY i.id`,
-    // 253402300799 is 9999-12-31 23:59:59, the last second DATETIME holds.
+    // A mute is in force only up to 4294967295, an unsigned 32-bit epoch second (admin's
+    // sanctions.current_mute and contracts.MUTE_UNTIL_MAX); the realm refuses a larger value, so a
+    // row above it is skipped like other malformed data. The bound also keeps TIMESTAMPADD inside
+    // DATETIME.
     `INSERT INTO sanctions
         (kind, account_id, game_account_id, reason, origin, issued_by, issued_at, expires_at)
         SELECT 'mute', g.account_id, g.id, COALESCE(m.reason, ''), 'import', 'import',
@@ -66,7 +69,7 @@ const IMPORTS = [
         FROM (SELECT o.game_account_id, ${MUTE_UNTIL} AS mute_until, ${MUTE_REASON} AS reason
             FROM game_account_options o) m
         JOIN game_accounts g ON g.id = m.game_account_id
-        WHERE m.mute_until > UNIX_TIMESTAMP() AND m.mute_until <= 253402300799
+        WHERE m.mute_until > UNIX_TIMESTAMP() AND m.mute_until <= 4294967295
             AND NOT EXISTS (SELECT 1 FROM sanctions s WHERE s.kind = 'mute'
                 AND s.game_account_id = g.id AND ${ACTIVE})
         ORDER BY g.id`,
