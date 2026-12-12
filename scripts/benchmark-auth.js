@@ -41,7 +41,13 @@ async function serve(mode) {
     let server;
     if (mode === 'networking') {
         runtime = require('../rest').createServer({
-            config: { environment: 'test', host: '127.0.0.1', port: 0 },
+            // The substitute database has no IP ban table, as in the direct modes.
+            config: {
+                environment: 'test',
+                host: '127.0.0.1',
+                port: 0,
+                ipBansEnabled: false,
+            },
             logger: dependencies.logger,
             factories: {
                 database: () => ({
