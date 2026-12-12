@@ -9,6 +9,8 @@ const {
     checkIP,
 } = require('../utils/admin-state');
 const { parse, SIGNATURE } = require('../utils/proxy-v2');
+const ConnectionPlugin = require('../servers/plugins/connection-plugin');
+const fixture = require('./fixtures/canonical-ip.json');
 
 function header(v6 = false) {
     const value = Buffer.alloc(v6 ? 52 : 28);
@@ -74,7 +76,20 @@ test('bans expire in UTC while suspension blocks independently and IPs canonical
     );
     assert.equal(canonicalIP('::ffff:192.0.2.1'), '192.0.2.1');
     assert.equal(canonicalIP('2001:0DB8:0:0:0:0:0:1'), '2001:db8::1');
-    assert.throws(() => canonicalIP('192.0.2.0/24'));
+    assert.equal(canonicalIP('2001:db8::1:0:0:0:1'), '2001:db8:0:1::1');
+    assert.equal(canonicalIP('2001:DB8:1:0:1:2:3:4'), '2001:db8:1:0:1:2:3:4');
+    for (const value of [
+        '192.0.2.0/24',
+        'fe80::1%eth0',
+        'fe80::1%1',
+        '2001:db8::1 ',
+        '01.2.3.4',
+        '',
+        null,
+        42,
+    ]) {
+        assert.throws(() => canonicalIP(value), /Invalid exact IP address/);
+    }
     await assert.rejects(
         checkIP(
             {
@@ -162,4 +177,76 @@ test('enabled IP bans reject active records and allow expired records', async ()
     await assert.rejects(checkIP(models, '192.0.2.1'), (error) => error === 0xa);
     models.IPBan.findOne = async () => ({ expiresAt: new Date(0) });
     await checkIP(models, '192.0.2.1');
+});
+
+test('canonicalIP produces the text of Python\'s ipaddress, as admin stores it', () => {
+    // Regenerate with test/fixtures/canonical-ip.py (every zero-run shape).
+    assert.ok(fixture.cases.length > 3000);
+    const wrong = fixture.cases.filter(
+        ([value, expected]) => canonicalIP(value) !== expected,
+    );
+    assert.deepEqual(wrong.slice(0, 5), []);
+});
+
+test('an IPv6 ban written by admin blocks a connection from that address', async () => {
+    // ip_bans.address holds admin's text; the lookup is an exact match.
+    const rows = [{ address: '2001:db8:0:1::1', expiresAt: null }];
+    const queried = [];
+    const admitted = [];
+    const plugin = new ConnectionPlugin(
+        { tlsEnabled: false },
+        {
+            ConnectionService: class {
+                onNewConnection(socket) {
+                    admitted.push(socket);
+                }
+                drain() {}
+            },
+        },
+    );
+    const server = await plugin.initialize({
+        signal: new AbortController().signal,
+        isAccepting: () => true,
+        models: {
+            ipBansEnabled: true,
+            IPBan: {
+                findOne: async ({ where }) => {
+                    queried.push(where.address);
+                    return rows.find((row) => row.address === where.address) ?? null;
+                },
+            },
+        },
+    });
+    const { PassThrough } = require('node:stream');
+    const connect = (remoteAddress) => {
+        const socket = new PassThrough();
+        socket.remoteAddress = remoteAddress;
+        server.emit('connection', socket);
+        return socket;
+    };
+    // The TCP peer spelling, the old BGS text and the PROXY header's address.
+    const proxied = Buffer.alloc(52);
+    SIGNATURE.copy(proxied);
+    proxied[12] = 0x21;
+    proxied[13] = 0x21;
+    proxied.writeUInt16BE(36, 14);
+    [0x2001, 0xdb8, 0, 1, 0, 0, 0, 1].forEach((group, index) =>
+        proxied.writeUInt16BE(group, 16 + index * 2),
+    );
+    const banned = [
+        connect('2001:db8:0:1:0:0:0:1'),
+        connect('2001:db8::1:0:0:0:1'),
+        connect(parse(proxied).address),
+    ];
+    const other = connect('2001:db8:0:1::2');
+    await plugin.drain();
+    assert.deepEqual(queried, [
+        '2001:db8:0:1::1',
+        '2001:db8:0:1::1',
+        '2001:db8:0:1::1',
+        '2001:db8:0:1::2',
+    ]);
+    assert.ok(banned.every((socket) => socket.destroyed));
+    assert.deepEqual(admitted, [other]);
+    other.destroy();
 });
