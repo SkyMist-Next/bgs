@@ -15,18 +15,33 @@ const PRUNE_PAUSE_MS = 250;
 const PRUNE_INTERVAL_MS = 3600000;
 const PRUNE_MIN_DELAY_MS = 60000;
 const LOG_INTERVAL_MS = 60000;
+const PRUNE_LOG_INTERVAL_MS = 86400000;
+// Server-side deadlines, in seconds (MariaDB max_statement_time). They abort lock
+// and metadata-lock waits, so a statement frees its pooled connection in time.
+// The insert matches the client-side timer. The id lookup is an index range read
+// of at most 5000 ids, normally milliseconds. A 5000-row delete also maintains
+// three secondary indexes and, on Galera, certifies one writeset, so it gets
+// more headroom; a run that hits either deadline ends and the next hour retries.
+const INSERT_DEADLINE_S = 2;
+const SELECT_DEADLINE_S = 5;
+const DELETE_DEADLINE_S = 15;
 const EVENTS = new Set(['client', 'web', 'join']);
 const ID = /^[0-9]{1,19}$/;
 const REALM_UID = /^[0-9A-Za-z-]{1,36}$/;
 
-const INSERT = `INSERT INTO account_logins
+// SET STATEMENT applies the deadline to this statement only; nothing stays set on
+// the pooled connection for the next user.
+const INSERT = `SET STATEMENT max_statement_time=${INSERT_DEADLINE_S} FOR
+    INSERT INTO account_logins
     (event, account_id, game_account_id, realm_uid, address, build, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)`;
 // ADR 0003: select ids with a plain read, then delete by primary key. A ranged
 // DELETE would lock the created_at index before PRIMARY.
-const SELECT_EXPIRED = `SELECT id FROM account_logins
+const SELECT_EXPIRED = `SET STATEMENT max_statement_time=${SELECT_DEADLINE_S} FOR
+    SELECT id FROM account_logins
     WHERE created_at < ? ORDER BY created_at LIMIT ?`;
-const DELETE_IDS = 'DELETE FROM account_logins WHERE id IN (?)';
+const DELETE_IDS = `SET STATEMENT max_statement_time=${DELETE_DEADLINE_S} FOR
+    DELETE FROM account_logins WHERE id IN (?)`;
 
 // LOGIN_HISTORY_DAYS: unset or empty means 90; 0 turns writing and pruning off.
 // Anything else that is not a whole number of days up to MAX_DAYS also turns
@@ -65,11 +80,13 @@ function poolBusy(sequelize) {
     return pool.waiting > 0 || (pool.available === 0 && pool.size >= pool.maxSize);
 }
 
-function deadlock(error) {
+function hasCause(error, code, errno) {
     return [error, error?.original, error?.parent].some(
-        (cause) => cause?.code === 'ER_LOCK_DEADLOCK' || cause?.errno === 1213,
+        (cause) => cause?.code === code || cause?.errno === errno,
     );
 }
+const deadlock = (error) => hasCause(error, 'ER_LOCK_DEADLOCK', 1213);
+const deadlineExceeded = (error) => hasCause(error, 'ER_STATEMENT_TIMEOUT', 1969);
 
 class LoginHistory {
     constructor({
@@ -99,8 +116,16 @@ class LoginHistory {
             minDelay,
         });
         this.inFlight = new Set();
-        this.counts = { recorded: 0, dropped: 0, invalid: 0, failed: 0, timedOut: 0 };
+        this.counts = {
+            recorded: 0,
+            dropped: 0,
+            invalid: 0,
+            failed: 0,
+            timedOut: 0,
+            pruneDeadlines: 0,
+        };
         this.lastLog = -Infinity;
+        this.lastPruneLog = -Infinity;
         this.stopped = false;
         this.closed = false;
         this.pruning = null;
@@ -207,7 +232,8 @@ class LoginHistory {
     // Deletes rows older than the limit, a batch at a time, until a short batch.
     // Several instances may run it at once: each deletes by primary key, a row
     // another instance removed first is simply not counted, and a deadlock with
-    // another instance ends this run quietly.
+    // another instance ends this run quietly. A statement aborted at its
+    // deadline also ends the run, logged at most once a day.
     prune() {
         if (!this.enabled || this.stopped) {
             return Promise.resolve(0);
@@ -219,7 +245,33 @@ class LoginHistory {
     }
 
     async pruneBatches() {
-        let deleted = 0;
+        const progress = { deleted: 0 };
+        try {
+            await this.pruneLoop(progress);
+        } catch (error) {
+            // Another instance deleting the same ids won (InnoDB victim, or a
+            // Galera certification failure); it carries on, so this run ends.
+            if (deadlock(error)) {
+                return progress.deleted;
+            }
+            if (!deadlineExceeded(error)) {
+                throw error;
+            }
+            this.counts.pruneDeadlines++;
+            const time = this.now();
+            if (time - this.lastPruneLog >= PRUNE_LOG_INTERVAL_MS) {
+                this.lastPruneLog = time;
+                this.logger?.info?.('Login history pruning stopped at a statement deadline', {
+                    ...failureDetail(error),
+                    deleted: progress.deleted,
+                    pruneDeadlines: this.counts.pruneDeadlines,
+                });
+            }
+        }
+        return progress.deleted;
+    }
+
+    async pruneLoop(progress) {
         while (!this.stopped && !poolBusy(this.sequelize)) {
             const rows = await this.sequelize.query(SELECT_EXPIRED, {
                 replacements: [sqlTime(this.now() - this.days * DAY_MS), this.batch],
@@ -229,22 +281,13 @@ class LoginHistory {
             if (!rows.length) {
                 break;
             }
-            try {
-                deleted += Number(
-                    await this.sequelize.query(DELETE_IDS, {
-                        replacements: [rows.map((row) => id(row.id))],
-                        type: QueryTypes.BULKDELETE,
-                        transaction: null,
-                    }),
-                ) || 0;
-            } catch (error) {
-                // Another instance deleting the same ids won (InnoDB victim, or a
-                // Galera certification failure); it carries on, so this run ends.
-                if (deadlock(error)) {
-                    break;
-                }
-                throw error;
-            }
+            progress.deleted += Number(
+                await this.sequelize.query(DELETE_IDS, {
+                    replacements: [rows.map((row) => id(row.id))],
+                    type: QueryTypes.BULKDELETE,
+                    transaction: null,
+                }),
+            ) || 0;
             if (rows.length < this.batch || this.stopped) {
                 break;
             }
@@ -258,7 +301,6 @@ class LoginHistory {
             });
             this.wake = null;
         }
-        return deleted;
     }
 
     // Hourly; the first run waits one to sixty-one minutes so pods spread out.
@@ -339,4 +381,7 @@ module.exports = {
     MAX_IN_FLIGHT,
     INSERT_TIMEOUT_MS,
     PRUNE_BATCH,
+    INSERT_DEADLINE_S,
+    SELECT_DEADLINE_S,
+    DELETE_DEADLINE_S,
 };

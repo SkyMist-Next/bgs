@@ -14,6 +14,9 @@ const {
     MAX_IN_FLIGHT,
     INSERT_TIMEOUT_MS,
     PRUNE_BATCH,
+    INSERT_DEADLINE_S,
+    SELECT_DEADLINE_S,
+    DELETE_DEADLINE_S,
 } = require('../utils/login-history');
 const migration = require('../migrations/20261213000003-account-logins');
 const { fixture, tick } = require('./support/server-fixture');
@@ -26,6 +29,7 @@ const ACCOUNT = '9007199254740993';
 const GAME = '9007199254740995';
 const REALM = '11111111-1111-4111-8111-111111111111';
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const quiet = () => ({ info() {}, error() {} });
 
 function recorder({ insert } = {}) {
     const calls = [];
@@ -57,6 +61,8 @@ test('contract constants: 90 days by default, 5000-row batches, a small bounded 
     assert.equal(PRUNE_BATCH, 5000);
     assert.ok(MAX_IN_FLIGHT >= 1 && MAX_IN_FLIGHT < 5, 'below the default pool maximum');
     assert.ok(INSERT_TIMEOUT_MS > 0 && INSERT_TIMEOUT_MS <= 2000);
+    assert.equal(INSERT_DEADLINE_S * 1000, INSERT_TIMEOUT_MS, 'the server aborts when the client stops waiting');
+    assert.ok(SELECT_DEADLINE_S > 0 && SELECT_DEADLINE_S <= DELETE_DEADLINE_S && DELETE_DEADLINE_S <= 60);
 });
 
 test('LOGIN_HISTORY_DAYS: unset means 90, 0 turns it off, anything unparsable turns it off', () => {
@@ -108,7 +114,7 @@ test('record writes the contract columns for each event, deferred and outside an
     for (const { sql, options } of f.calls) {
         assert.match(
             sql.replace(/\s+/g, ' '),
-            /^INSERT INTO account_logins \(event, account_id, game_account_id, realm_uid, address, build, created_at\) VALUES \(\?, \?, \?, \?, \?, \?, \?\)$/,
+            /^SET STATEMENT max_statement_time=2 FOR INSERT INTO account_logins \(event, account_id, game_account_id, realm_uid, address, build, created_at\) VALUES \(\?, \?, \?, \?, \?, \?, \?\)$/,
         );
         assert.equal(options.transaction, null);
         assert.equal(options.type, 'INSERT');
@@ -303,7 +309,7 @@ function table(ages, { busyAfter } = {}) {
             if (busyAfter !== undefined && statements.length >= busyAfter) {
                 sequelize.connectionManager.pool.waiting = 1;
             }
-            if (sql.startsWith('SELECT')) {
+            if (/ FOR SELECT /.test(sql.replace(/\s+/g, ' '))) {
                 const [cutoff, limit] = options.replacements;
                 const before = Date.parse(cutoff.replace(' ', 'T') + 'Z');
                 return [...rows]
@@ -331,10 +337,13 @@ test('prune deletes only rows older than the limit by primary key, without locki
     const [select, remove] = t.statements;
     assert.equal(
         select.sql.replace(/\s+/g, ' '),
-        'SELECT id FROM account_logins WHERE created_at < ? ORDER BY created_at LIMIT ?',
+        'SET STATEMENT max_statement_time=5 FOR SELECT id FROM account_logins WHERE created_at < ? ORDER BY created_at LIMIT ?',
     );
     assert.deepEqual(select.options.replacements, ['2026-09-14 01:02:03.456', 5000]);
-    assert.equal(remove.sql, 'DELETE FROM account_logins WHERE id IN (?)');
+    assert.equal(
+        remove.sql.replace(/\s+/g, ' '),
+        'SET STATEMENT max_statement_time=15 FOR DELETE FROM account_logins WHERE id IN (?)',
+    );
     assert.deepEqual(remove.options.replacements, [[1n, 2n, 3n]]);
     for (const { options } of t.statements) {
         assert.equal(options.transaction, null);
@@ -350,7 +359,7 @@ test('prune works in batches, pauses between them, and stops at the first short 
         const t = table([...Array(old).fill(200 * DAY), DAY]);
         const h = new LoginHistory({ sequelize: t.sequelize, now: () => NOW, batch: 3, pause: 1 });
         assert.equal(await h.prune(), old);
-        const kinds = t.statements.map(({ sql }) => sql.split(' ')[0]);
+        const kinds = t.statements.map(({ sql }) => sql.replace(/\s+/g, ' ').split(' ')[4]);
         assert.equal(kinds.filter((kind) => kind === 'SELECT').length, selects);
         assert.equal(kinds.filter((kind) => kind === 'DELETE').length, deletes);
         assert.equal(t.rows.size, 1);
@@ -367,6 +376,70 @@ test('prune is single-flight per process and safe with several instances at once
     assert.equal(t.rows.size, 0);
 });
 
+const STATEMENT_TIMEOUT = () =>
+    Object.assign(new Error('secret statement text'), {
+        name: 'SequelizeDatabaseError',
+        original: { code: 'ER_STATEMENT_TIMEOUT', errno: 1969 },
+    });
+
+test('an insert the server aborts at its deadline is counted with its code only', async () => {
+    const f = recorder({ insert: () => Promise.reject(STATEMENT_TIMEOUT()) });
+    const h = history(f);
+    h.record({ event: 'client', accountId: ACCOUNT, address: '192.0.2.1' });
+    await h.close();
+    assert.equal(h.counts.failed, 1);
+    assert.equal(f.logs[0].reason, 'failed');
+    assert.equal(f.logs[0].code, 'ER_STATEMENT_TIMEOUT');
+    assert.equal(f.logs[0].errno, 1969);
+    assert.doesNotMatch(JSON.stringify(f.logs), /secret|192\.0\.2\.1|9007199254740993/);
+});
+
+test('a prune statement aborted at its deadline ends the run quietly, logged once a day', async () => {
+    let now = NOW;
+    for (const kind of ['SELECT', 'DELETE']) {
+        const t = table(Array(10).fill(200 * DAY));
+        const query = t.sequelize.query;
+        let aborts = true;
+        t.sequelize.query = async (sql, options) => {
+            const statement = sql.replace(/\s+/g, ' ');
+            if (aborts && statement.includes(' FOR ' + kind + ' ') && t.statements.length >= 2) {
+                t.statements.push({ sql, options });
+                throw STATEMENT_TIMEOUT();
+            }
+            return query(sql, options);
+        };
+        const logs = [];
+        const h = new LoginHistory({
+            sequelize: t.sequelize,
+            logger: {
+                info: (message, fields) => logs.push({ message, ...fields }),
+                error: (message) => logs.push({ level: 'error', message }),
+            },
+            now: () => now,
+            batch: 3,
+            pause: 0,
+        });
+        assert.equal(await h.prune(), 3, kind);
+        assert.equal(await h.prune(), 0, 'the next run tries again and stops again');
+        assert.equal(h.counts.pruneDeadlines, 2);
+        assert.deepEqual(logs, [
+            {
+                message: 'Login history pruning stopped at a statement deadline',
+                errorName: 'SequelizeDatabaseError',
+                code: 'ER_STATEMENT_TIMEOUT',
+                errno: 1969,
+                deleted: 3,
+                pruneDeadlines: 1,
+            },
+        ]);
+        now += DAY;
+        await h.prune();
+        assert.equal(logs.length, 2, 'a persistent stall is reported again a day later');
+        aborts = false;
+        now += DAY;
+    }
+});
+
 test('a deadlock with another pruning instance ends the run quietly; other failures reject', async () => {
     for (const [failure, outcome] of [
         [{ original: { code: 'ER_LOCK_DEADLOCK', errno: 1213 } }, 'quiet'],
@@ -377,7 +450,7 @@ test('a deadlock with another pruning instance ends the run quietly; other failu
         const query = t.sequelize.query;
         let deletes = 0;
         t.sequelize.query = async (sql, options) => {
-            if (sql.startsWith('DELETE') && ++deletes === 2) {
+            if (/ FOR DELETE /.test(sql.replace(/\s+/g, ' ')) && ++deletes === 2) {
                 throw Object.assign(new Error('conflict'), failure);
             }
             return query(sql, options);
@@ -674,5 +747,104 @@ test(
             WHERE created_at < '2026-01-01' ORDER BY created_at LIMIT 5000`,
         );
         assert.equal(plan.key, 'account_logins_created');
+    },
+);
+
+// Opt-in only: the server-side deadline aborts lock waits and leaves the pooled connection clean.
+// BGS_SOCIAL_TEST_PORT=33323 node --test --test-concurrency=1 test/login-history.test.js
+test(
+    'MariaDB aborts history statements stuck on a metadata lock or a gap lock and reuses the connection',
+    { skip: !process.env.BGS_SOCIAL_TEST_PORT, timeout: 60000 },
+    async (t) => {
+        const port = Number(process.env.BGS_SOCIAL_TEST_PORT);
+        assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
+        const database = 'login_history_lock_' + randomBytes(6).toString('hex');
+        const options = (max) => ({
+            host: '127.0.0.1',
+            port,
+            dialect: 'mysql',
+            logging: false,
+            timezone: '+00:00',
+            pool: { max, min: 0 },
+            dialectOptions: { supportBigNumbers: true, bigNumberStrings: true },
+        });
+        const admin = new Sequelize('', 'root', '', options(1));
+        await admin.query(`CREATE DATABASE ${database}`);
+        // One connection each: history must reuse the very connection it was aborted on.
+        const db = new Sequelize(database, 'root', '', options(1)),
+            holder = new Sequelize(database, 'root', '', options(1));
+        t.after(async () => {
+            try {
+                await holder.close();
+                await db.close();
+                await admin.query(`DROP DATABASE IF EXISTS ${database}`);
+            } finally {
+                await admin.close();
+            }
+        });
+        await migration.up(db.getQueryInterface(), DataTypes);
+        await db.query(
+            `INSERT INTO account_logins (event, account_id, address, created_at)
+            VALUES ('client', 1, '192.0.2.1', '2000-01-01 00:00:00.000')`,
+        );
+        const settled = async (h) => {
+            const started = performance.now();
+            while (h.inFlight.size) {
+                assert.ok(performance.now() - started < 10000, 'the insert was not aborted');
+                await delay(20);
+            }
+            return performance.now() - started;
+        };
+        const entry = { event: 'client', accountId: ACCOUNT, address: '192.0.2.1' };
+
+        // (a) Metadata lock: another session holds the table for writing.
+        await holder.query('LOCK TABLES account_logins WRITE');
+        const h = new LoginHistory({ sequelize: db, now: () => NOW, logger: quiet() });
+        h.record(entry);
+        const metadataMs = await settled(h);
+        t.diagnostic(`insert behind a metadata lock aborted after ${Math.round(metadataMs)} ms`);
+        assert.ok(metadataMs >= 1500 && metadataMs < 5000, String(metadataMs));
+        assert.equal(h.counts.recorded, 0);
+        assert.equal(h.counts.failed + h.counts.timedOut, 1);
+        // The id lookup of a prune is bounded the same way and ends its run quietly.
+        const pruner = new LoginHistory({ sequelize: db, now: () => NOW, logger: quiet() });
+        const pruneStarted = performance.now();
+        assert.equal(await pruner.prune(), 0);
+        const pruneMs = performance.now() - pruneStarted;
+        t.diagnostic(`prune lookup behind a metadata lock ended after ${Math.round(pruneMs)} ms`);
+        assert.ok(pruneMs >= 4000 && pruneMs < 8000, 'stopped by the 5 s deadline');
+        assert.equal(pruner.counts.pruneDeadlines, 1);
+        await holder.query('UNLOCK TABLES');
+
+        // The aborted statement left nothing set on the pooled connection.
+        const [[session]] = await db.query(
+            'SELECT @@max_statement_time AS deadline, CONNECTION_ID() AS id',
+        );
+        assert.equal(Number(session.deadline), 0);
+        h.record(entry);
+        await settled(h);
+        assert.equal(h.counts.recorded, 1, 'the same connection records again');
+        const [[again]] = await db.query('SELECT CONNECTION_ID() AS id');
+        assert.equal(again.id, session.id);
+
+        // (b) Gap lock: an open transaction locks every id above the last row.
+        const lock = await holder.transaction();
+        await holder.query('SELECT id FROM account_logins WHERE id > 0 FOR UPDATE', {
+            transaction: lock,
+        });
+        h.record(entry);
+        const gapMs = await settled(h);
+        t.diagnostic(`insert behind a gap lock aborted after ${Math.round(gapMs)} ms`);
+        assert.ok(gapMs >= 1500 && gapMs < 5000, String(gapMs));
+        assert.equal(h.counts.recorded, 1);
+        await lock.rollback();
+        h.record(entry);
+        await settled(h);
+        assert.equal(h.counts.recorded, 2);
+        const [[{ count }]] = await db.query(
+            "SELECT COUNT(*) AS count FROM account_logins WHERE address = '192.0.2.1' AND account_id = ?",
+            { replacements: [ACCOUNT] },
+        );
+        assert.equal(Number(count), 2, 'the aborted inserts wrote nothing');
     },
 );
