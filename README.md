@@ -729,7 +729,12 @@ rows once an hour, first after a random delay of one to sixty-one minutes, at mo
 Recording never delays or fails a login. The insert runs after the login
 continues, outside any transaction, with at most two in flight per process and a
 two-second timeout. When both are in flight, or the SQL pool has no idle
-connection, the row is dropped. Dropped and failed rows are counted and summarized
+connection, the row is dropped. Each history statement carries its own MariaDB
+deadline (`SET STATEMENT max_statement_time=… FOR …`, which leaves nothing set
+on the pooled connection): 2 s for the insert, 5 s for the prune's id lookup and
+15 s for each delete. These abort lock and metadata-lock waits. A prune statement
+stopped at its deadline ends that run, logged at most once a day; the next hour
+retries. This is MariaDB syntax; the statements do not run on MySQL. Dropped and failed rows are counted and summarized
 in at most one log line a minute, without account or address. History is
 therefore best effort under load.
 
