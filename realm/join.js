@@ -6,6 +6,7 @@ const { ClientSessions, eligibleGame } = require('../utils/client-sessions');
 const { Sessions, JOIN_TICKET_SECONDS } = require('./sessions');
 const { CataclysmSessions } = require('./cataclysm-sessions');
 const { realmAccountName } = require('../utils/wow-license');
+const { recordLogin } = require('../utils/login-history');
 
 // Realm-list tickets share the client session lifetime.
 const LIST_TICKET_SECONDS = 300;
@@ -295,10 +296,21 @@ class RealmJoin {
                 platform: clientPlatform(record.info.platform),
                 gm_level: security,
             };
-            return {
-                endpoints: selected.endpoints,
-                ...(await projection.issue(this, joinRecord, record, game)),
-            };
+            const issued = await projection.issue(
+                this,
+                joinRecord,
+                record,
+                game,
+            );
+            recordLogin(this.models.loginHistory, {
+                event: 'join',
+                accountId: game.accountId,
+                gameAccountId: game.id,
+                realmUid: selected.realmUid,
+                address: record.owner.address,
+                build: selected.build,
+            });
+            return { endpoints: selected.endpoints, ...issued };
         } catch {
             throw 0x80000075;
         } //ERROR_UTIL_SERVER_UNABLE_TO_GENERATE_JOIN_TICKET

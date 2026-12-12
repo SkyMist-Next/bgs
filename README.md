@@ -711,6 +711,28 @@ Frontend admission, web login, credential verification and protected RPCs rechec
 bans. Deploy the application changes before enabling bans in an existing release
 whose REST implementation still checks its HTTPS peer.
 
+### Login history
+
+`20261213000003-account-logins.js` adds `account_logins`. BGS writes one row per
+successful client logon (web credential or reconnect credential, event `client`),
+web login (`web`) and issued realm join ticket (`join`, with game account and
+Realm UID). The address is the canonical form the IP-ban checks use; IPv4-mapped
+IPv6 addresses are stored as IPv4.
+
+`LOGIN_HISTORY_DAYS` sets the retention, 90 days when unset or empty. `0` turns
+both writing and pruning off. Any other value that is not a whole number of days
+up to 36500 also turns both off and logs one error at startup, so a typo never
+keeps addresses longer than intended. Each authentication worker deletes expired
+rows once an hour, first after a random delay of one to sixty-one minutes, at most
+5000 rows per statement; several replicas may prune at once.
+
+Recording never delays or fails a login. The insert runs after the login
+continues, outside any transaction, with at most two in flight per process and a
+two-second timeout. When both are in flight, or the SQL pool has no idle
+connection, the row is dropped. Dropped and failed rows are counted and summarized
+in at most one log line a minute, without account or address. History is
+therefore best effort under load.
+
 ## Operator realm directory
 
 Realm discovery, listing, and joining read `BGS_REALM_DATABASE.realmlist`

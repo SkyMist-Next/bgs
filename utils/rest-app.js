@@ -4,6 +4,7 @@ const bcrypt = require('bcrypt');
 const express = require('express');
 const { blocked, checkIP } = require('./admin-state');
 const { metadata } = require('./authenticator');
+const { recordLogin } = require('./login-history');
 
 module.exports = function createRestApp({
     models,
@@ -150,6 +151,12 @@ module.exports = function createRestApp({
                     proof,
                     pending.challenge,
                 );
+                recordLogin(models.loginHistory, {
+                    event: 'web',
+                    accountId: account.id,
+                    address: ticket.address,
+                    build: ticket.applicationVersion,
+                });
                 return res.json({
                     login_ticket: ticket.ticket,
                     authentication_state: 'DONE',
@@ -207,6 +214,12 @@ module.exports = function createRestApp({
                 account.id,
                 state,
             );
+            recordLogin(models.loginHistory, {
+                event: 'web',
+                accountId: account.id,
+                address: ticket.address,
+                build: ticket.applicationVersion,
+            });
 
             return res.json({
                 login_ticket: ticket.ticket,
