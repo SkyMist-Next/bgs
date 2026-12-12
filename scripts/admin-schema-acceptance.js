@@ -23,8 +23,14 @@ async function main() {
             .readdirSync(require('node:path').join(__dirname, '../migrations'))
             .filter((f) => f.endsWith('.js'))
             .sort();
+        // Held back: the administration migration is exercised below, and these two
+        // alter the tables it creates, so they run after it.
+        const later = [
+            '20261108000000-admin-request-list-index.js',
+            '20261213000001-support-journal.js',
+        ];
         for (const file of files.filter(
-            (f) => !f.startsWith('20261102') && !f.startsWith('20261108'),
+            (f) => !f.startsWith('20261102') && !later.includes(f),
         )) {
             await require('../migrations/' + file).up(q, Sequelize);
             await q.bulkInsert('SequelizeMeta', [{ name: file }]);
@@ -60,12 +66,12 @@ async function main() {
             { name: '20261102000000-administration.js' },
         ]);
         await require('./guild-acceptance')(sql);
-        const index = require('../migrations/20261108000000-admin-request-list-index');
-        await index.up(q);
-        await index.up(q);
-        await q.bulkInsert('SequelizeMeta', [
-            { name: '20261108000000-admin-request-list-index.js' },
-        ]);
+        for (const file of later) {
+            const dependent = require('../migrations/' + file);
+            await dependent.up(q, Sequelize);
+            await dependent.up(q, Sequelize); // Resumable: a second run changes nothing.
+            await q.bulkInsert('SequelizeMeta', [{ name: file }]);
+        }
     } finally {
         await sql.close();
     }
