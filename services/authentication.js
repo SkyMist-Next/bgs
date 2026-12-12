@@ -4,7 +4,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { blocked, checkIP } = require('../utils/admin-state');
+const { blocked, checkIP, sameIP } = require('../utils/admin-state');
 const { requireProof } = require('../utils/authenticator');
 const { ClientSessions, eligibleGame } = require('../utils/client-sessions');
 const { recordLogin } = require('../utils/login-history');
@@ -138,7 +138,9 @@ class AuthenticationService extends Service {
                     : null;
             if (
                 !record ||
-        record.address !== context.identity.address ||
+        // A credential lives a day: one issued by an older replica carries
+        // the address in the text it wrote (bgs#24).
+        !sameIP(record.address, context.identity.address) ||
         record.program !== context.request.program ||
         Number(record.applicationVersion || 0) !==
           Number(context.request.applicationVersion || 0)

@@ -144,3 +144,21 @@ test('only an authenticated connection can issue a credential', async () => {
     const f = setup();
     await assert.rejects(f.generate('anonymous'), (error) => error === 0xa);
 });
+
+test('a credential holding the old address text reconnects from the same address', async () => {
+    // bgs#24: replicas before the fix wrote '2001:db8::1:0:0:0:1'.
+    const f = setup();
+    f.sessions.get('first').address = '2001:db8::1:0:0:0:1';
+    let credential = await f.generate('first');
+    assert.equal(
+        await f.reconnect(credential, 'second', { address: '2001:db8:0:1::1' }),
+        0,
+    );
+    f.sessions.get('first').address = '2001:db8::1:0:0:0:1';
+    credential = await f.generate('first');
+    assert.equal(
+        await f.reconnect(credential, 'third', { address: '2001:db8:0:1::2' }),
+        0xa,
+        'another address',
+    );
+});

@@ -51,6 +51,14 @@ function canonicalIP(value) {
             '::' +
             groups.slice(start + length).join(':');
 }
+// Whether two values spell the same exact IP address; false if either is not one.
+function sameIP(left, right) {
+    try {
+        return canonicalIP(left) === canonicalIP(right);
+    } catch {
+        return false;
+    }
+}
 function trustedPeer(address, ranges) {
     const ip = ipaddr.process(canonicalIP(address));
     return ranges.some((range) => {
@@ -99,6 +107,7 @@ async function privilege(models, id, realmUid, options = {}) {
 module.exports = {
     privilege,
     canonicalIP,
+    sameIP,
     trustedPeer,
     banned,
     blocked,
