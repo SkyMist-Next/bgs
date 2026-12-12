@@ -7,7 +7,8 @@
     "battlenet-15595": 1,
     "battlenet-26972": 1,
     "staff-schema": 1,
-    "journal-context-schema": 1
+    "journal-context-schema": 1,
+    "sanction-schema": 1
   },
   "requires": {
     "operator": {
@@ -32,6 +33,7 @@
     "20261105000000-wow-license-identity.js",
     "20261108000000-admin-request-list-index.js",
     "20261213000000-support-staff.js",
-    "20261213000001-support-journal.js"
+    "20261213000001-support-journal.js",
+    "20261213000002-support-sanctions.js"
   ]
 }
