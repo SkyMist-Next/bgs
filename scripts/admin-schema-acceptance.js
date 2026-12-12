@@ -23,11 +23,12 @@ async function main() {
             .readdirSync(require('node:path').join(__dirname, '../migrations'))
             .filter((f) => f.endsWith('.js'))
             .sort();
-        // Held back: the administration migration is exercised below, and these two
+        // Held back: the administration migration is exercised below, and these
         // alter the tables it creates, so they run after it.
         const later = [
             '20261108000000-admin-request-list-index.js',
             '20261213000001-support-journal.js',
+            '20261214000000-support-list-indexes.js',
         ];
         for (const file of files.filter(
             (f) => !f.startsWith('20261102') && !later.includes(f),
