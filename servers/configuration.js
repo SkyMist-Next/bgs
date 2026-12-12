@@ -23,6 +23,8 @@ function configuration(kind, env = process.env) {
     return {
         realmDatabase: env.BGS_REALM_DATABASE || 'skymist_operator',
         ipBansEnabled: env.BGS_IP_BANS_ENABLED !== 'false',
+        // Validated once, at startup, by the server (utils/login-history.js).
+        loginHistoryDays: env.LOGIN_HISTORY_DAYS,
         env,
         environment: env.NODE_ENV,
         database,

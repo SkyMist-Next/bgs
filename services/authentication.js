@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { blocked, checkIP } = require('../utils/admin-state');
 const { requireProof } = require('../utils/authenticator');
 const { ClientSessions, eligibleGame } = require('../utils/client-sessions');
+const { recordLogin } = require('../utils/login-history');
 
 const Service = require('./service');
 const ChallengeListener = require('../listeners/challenge');
@@ -229,6 +230,15 @@ class AuthenticationService extends Service {
             } catch {
                 status = 1;
             }
+        }
+        if (status === 0) {
+            // Web-credential and reconnect logons both end here.
+            recordLogin(this.models.loginHistory, {
+                event: 'client',
+                accountId: account.id,
+                address: context.identity?.address,
+                build: grant.applicationVersion,
+            });
         }
         const listener = new AuthenticationListener(context, this.amqpConnection);
         try {

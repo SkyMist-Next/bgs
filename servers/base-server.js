@@ -3,6 +3,7 @@
 const { deadline } = require('../utils/deadline');
 const { dependencyProbe } = require('../utils/dependency-probe');
 const { failureDetail } = require('../utils/failure-detail');
+const { LoginHistory, retentionDays } = require('../utils/login-history');
 
 class BaseServer {
     constructor({
@@ -224,9 +225,18 @@ class BaseServer {
                                 ? models.forceClose()
                                 : models.sequelize.connectionManager?.pool?.destroyAllNow(),
                 );
+                const retention = retentionDays(config.loginHistoryDays);
+                if (!retention.valid) {
+                    logger?.error('LOGIN_HISTORY_DAYS is invalid; login history is off');
+                }
                 this.dependencies.models = Object.assign(resource.value, {
                     realmDatabase: config.realmDatabase,
                     ipBansEnabled: config.ipBansEnabled !== false,
+                    loginHistory: new LoginHistory({
+                        sequelize: resource.value.sequelize,
+                        logger,
+                        days: retention.days,
+                    }),
                 });
                 const sql = resource.value.sequelize;
                 await sql.authenticate();
@@ -442,6 +452,7 @@ class BaseServer {
         this.transition('stopping');
         this.controller.abort(new Error('Server stopping'));
         clearTimeout(this.monitorTimer);
+        this.dependencies.models?.loginHistory?.stopPruning();
         // Admission is disabled synchronously, before awaiting any work.
         const admission = this.attempt('Stopping admission failed', () =>
             this.onStopAccepting(),
@@ -455,6 +466,10 @@ class BaseServer {
         const graceful = (async () => {
             await admission;
             await this.attempt('Workload drain failed', () => this.onDrain());
+            // Bounded: in-flight history inserts and the current prune, before SQL closes.
+            await this.attempt('Login history drain failed', () =>
+                this.dependencies.models?.loginHistory?.close(),
+            );
             await Promise.all(
                 [...this.resources].map((resource) => this.closeResource(resource)),
             );
