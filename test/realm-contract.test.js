@@ -113,31 +113,57 @@ test('malformed envelopes and unsupported operations fail before dispatch', () =
     }
     assert.throws(() => validate(Buffer.from([0xff]), properties));
 });
-test('policy reads require the canonical actual peer address', () => {
+test('policy reads accept any spelling of the peer address and carry its canonical text', () => {
     const { request, properties } = fixture();
     request.operation = 'account.policy';
     request.generation = '1';
-    request.arguments = { address: '127.0.0.1' };
-    assert.equal(
-        validate(Buffer.from(JSON.stringify(request)), properties).arguments
-            .address,
-        '127.0.0.1',
-    );
+    const read = (address) => {
+        request.arguments = { address };
+        return validate(Buffer.from(JSON.stringify(request)), properties)
+            .arguments.address;
+    };
+    assert.equal(read('127.0.0.1'), '127.0.0.1');
+    assert.equal(read('::ffff:127.0.0.1'), '127.0.0.1');
+    // bgs#24: the text older BGS replicas wrote and the realm's libuv text.
+    assert.equal(read('2001:db8::1:0:0:0:1'), '2001:db8:0:1::1');
+    assert.equal(read('2001:db8:0:1::1'), '2001:db8:0:1::1');
+    assert.equal(read('2001:DB8:0:1:0:0:0:1'), '2001:db8:0:1::1');
     for (const address of [
         'not-an-ip',
-        '::ffff:127.0.0.1',
         '127.0.0.1\n',
+        '192.0.2.0/24',
+        'fe80::1%eth0',
         null,
     ]) {
-        request.arguments = { address };
-        assert.throws(() =>
-            validate(Buffer.from(JSON.stringify(request)), properties),
-        );
+        assert.throws(() => read(address), { code: 'INVALID_PEER_ADDRESS' });
     }
     request.arguments = {};
     assert.throws(() =>
         validate(Buffer.from(JSON.stringify(request)), properties),
     );
+});
+test('a join peer in the old text compares equal to the new text, fingerprint included', () => {
+    const { request, properties } = fixture();
+    request.operation = 'client.join';
+    request.generation = '1';
+    const join = (peer) => {
+        request.arguments = {
+            realm_address: 16842753,
+            client_secret: 'ab'.repeat(32),
+            locale: 'enUS',
+            platform: 'Wn64',
+            peer,
+        };
+        return validate(Buffer.from(JSON.stringify(request)), properties);
+    };
+    const old = join('2001:db8::1:0:0:0:1'),
+        current = join('2001:db8:0:1::1');
+    assert.equal(old.arguments.peer, '2001:db8:0:1::1');
+    assert.deepEqual(old, current);
+    assert.equal(fingerprint(old), fingerprint(current));
+    for (const peer of ['not-an-ip', 'fe80::1%eth0', '']) {
+        assert.throws(() => join(peer), { code: 'INVALID_PEER_ADDRESS' });
+    }
 });
 test('staged reservations bound the complete save and each chunk', () => {
     const { request, properties } = fixture();

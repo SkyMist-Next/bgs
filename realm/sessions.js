@@ -80,12 +80,17 @@ function owner(record) {
     id(record.account_id);
     id(record.generation, true);
     wireProof(record);
+    // Any spelling of the address is valid (records written by older replicas
+    // carry another text, bgs#24). The record carries the canonical text from
+    // here on, so claimant comparisons and records written back use it.
+    let address;
     try {
-        if (canonicalIP(record.address) !== record.address) {
-            throw new Error();
-        }
+        address = canonicalIP(record.address);
     } catch {
         throw new Failure('INVALID_SESSION_ADDRESS');
+    }
+    if (address !== record.address) {
+        record.address = address;
     }
     if (
         !Number.isInteger(record.build) ||

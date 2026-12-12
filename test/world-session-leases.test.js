@@ -165,3 +165,16 @@ test('claimant and world identity compare different fields', () => {
         false,
     );
 });
+
+test('a lease in the old address text is live and reads with the canonical text', async () => {
+    // bgs#24: '2001:db8::1:0:0:0:1' is the text older replicas wrote.
+    const f = fixture({
+        raw: JSON.stringify({ ...lease, address: '2001:db8::1:0:0:0:1' }),
+    });
+    const expected = { ...lease, address: '2001:db8:0:1::1' };
+    assert.deepEqual(await f.leases.read(lease.game_account_id), expected);
+    assert.deepEqual(
+        await f.leases.live(lease.game_account_id, { expected }),
+        expected,
+    );
+});

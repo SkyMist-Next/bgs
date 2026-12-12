@@ -39,6 +39,16 @@ function id(value, zero = false) {
     }
     return value;
 }
+// Any spelling of one IP address is accepted (realms format with libuv, and
+// older BGS replicas wrote another text, bgs#24); the request carries the
+// canonical text from here on, so IP bans, records and fingerprints use it.
+function peerAddress(value) {
+    try {
+        return canonicalIP(value);
+    } catch {
+        throw new Failure('INVALID_PEER_ADDRESS');
+    }
+}
 function exact(value, keys) {
     if (
         !value ||
@@ -305,13 +315,7 @@ function validate(body, properties, now = Date.now()) {
             break;
         case 'account.policy':
             exact(args, ['address']);
-            try {
-                if (canonicalIP(args.address) !== args.address) {
-                    throw new Error();
-                }
-            } catch {
-                throw new Failure('INVALID_PEER_ADDRESS');
-            }
+            args.address = peerAddress(args.address);
             break;
         case 'account.restore-policy':
             exact(args, []);
@@ -337,13 +341,7 @@ function validate(body, properties, now = Date.now()) {
             ) {
                 throw new Failure('INVALID_ARGUMENTS');
             }
-            try {
-                if (canonicalIP(args.peer) !== args.peer) {
-                    throw new Error();
-                }
-            } catch {
-                throw new Failure('INVALID_PEER_ADDRESS');
-            }
+            args.peer = peerAddress(args.peer);
             break;
         case 'state.read':
             exact(args, ['domain', 'after', 'limit']);
