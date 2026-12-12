@@ -240,3 +240,66 @@ test('ticket collision discovered after WATCH never publishes a partial pending 
     await assert.rejects(f.sessions.issue(ticket, f.record), /TICKET_COLLISION/);
     assert.equal(f.data.has(pendingKey(uid, f.record.realm_account_name)), false);
 });
+test('records in the old address text are accepted and compare equal to the new text', async () => {
+    // bgs#24: older replicas wrote '2001:db8::1:0:0:0:1'; the canonical text is
+    // '2001:db8:0:1::1', which is also what the realm formats (libuv).
+    const OLD = '2001:db8::1:0:0:0:1',
+        NEW = '2001:db8:0:1::1';
+    const f = fixture(),
+        sessions = new Sessions(f.store),
+        lease = leaseKey(f.proposed.game_account_id),
+        proposed = { ...f.proposed, address: NEW },
+        proof = worldProof(
+            f.record.realm_account_name,
+            Buffer.from(f.record.realm_key, 'hex'),
+            7,
+            11,
+        );
+    assert.equal(validateTicket({ ...f.record, address: OLD }).address, NEW);
+    await f.sessions.issue(ticket, { ...f.record, address: OLD });
+    assert.equal(JSON.parse(f.data.get(ticketKey(uid, ticket))).address, NEW);
+    // A ticket an older replica left in Redis still claims.
+    const observed = JSON.stringify({ ...f.record, address: OLD });
+    f.data.set(ticketKey(uid, ticket), observed);
+    assert.equal(
+        (await f.sessions.claim(ticket, observed, proposed, proof, 7, 11)).address,
+        NEW,
+    );
+    // A lease in the old text belongs to the same claimant in the new text.
+    const bound = { ...f.proposed, address: OLD, generation: '9' };
+    f.data.set(lease, JSON.stringify(bound));
+    assert.deepEqual(
+        await f.sessions.claim(ticket, observed, proposed, proof, 7, 11),
+        { ...bound, address: NEW },
+    );
+    await assert.rejects(
+        f.sessions.claim(
+            ticket,
+            observed,
+            { ...proposed, address: '2001:db8:0:1::2' },
+            proof,
+            7,
+            11,
+        ),
+        /SESSION_ALREADY_ACTIVE/,
+    );
+    // Updates match across texts, and a record written back has the new text.
+    f.data.set(lease, JSON.stringify({ ...f.proposed, address: OLD }));
+    assert.equal((await sessions.update(proposed, 'bind', '5')).address, NEW);
+    assert.equal(JSON.parse(f.data.get(lease)).address, NEW);
+    await sessions.update(
+        { ...f.proposed, address: OLD, generation: '5' },
+        'release',
+    );
+    assert.equal(f.data.has(lease), false);
+    for (const address of ['not-an-ip', 'fe80::1%eth0', '192.0.2.0/24']) {
+        assert.throws(
+            () => validateTicket({ ...f.record, address }),
+            /INVALID_15595_TICKET/,
+        );
+        await assert.rejects(
+            sessions.update({ ...f.proposed, address }, 'renew'),
+            /INVALID_SESSION_ADDRESS/,
+        );
+    }
+});

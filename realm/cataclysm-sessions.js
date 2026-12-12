@@ -52,11 +52,13 @@ function validateTicket(record) {
       typeof record.locale !== 'string' ||
       !/^[a-z]{2}[A-Z]{2}$/.test(record.locale) ||
       typeof record.platform !== 'string' ||
-      !/^[A-Za-z0-9]{1,4}$/.test(record.platform) ||
-      canonicalIP(record.address) !== record.address
+      !/^[A-Za-z0-9]{1,4}$/.test(record.platform)
         ) {
             throw new Error();
         }
+        // Any spelling is valid (bgs#24); the ticket carries the canonical text
+        // from here on, and issue() writes that text for the realm to read.
+        record.address = canonicalIP(record.address);
     } catch {
         throw new Failure('INVALID_15595_TICKET');
     }
