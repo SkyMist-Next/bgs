@@ -38,6 +38,7 @@
     "20261213000001-support-journal.js",
     "20261213000002-support-sanctions.js",
     "20261213000003-account-logins.js",
-    "20261214000000-support-list-indexes.js"
+    "20261214000000-support-list-indexes.js",
+    "20261214000001-sanction-import.js"
   ]
 }
