@@ -5,7 +5,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { EventEmitter } = require('node:events');
-const { validate: validateEnvelope, Failure } = require('../realm/contract');
+const { validate: validateEnvelope, Failure, LIMIT } = require('../realm/contract');
 const support = require('../realm/support');
 const RealmService = require('../realm/service');
 const RealmReceiver = require('../realm/receiver');
@@ -191,6 +191,79 @@ test('the other operations take exactly their arguments', () => {
     refused('support.survey', survey({ main: -1 }));
     refused('support.survey', { answers: { main: 1, items: [] } });
     refused('support.survey', {});
+});
+
+test('text holds no control character other than tab and line breaks', () => {
+    const allowed = 'a\tb\nc\r\nd';
+    check('support.submit', submission({ text: allowed, chat_log: [{ at: 1, text: allowed }] }));
+    check('support.survey', survey({ items: [{ id: 1, rank: 1, comment: allowed }], comment: allowed }));
+    for (let code = 0; code < 0x20; code++) {
+        if ([0x09, 0x0a, 0x0d].includes(code)) {
+            continue;
+        }
+        const bad = 'a' + String.fromCharCode(code) + 'b';
+        refused('support.submit', submission({ text: bad }));
+        refused('support.submit', submission({ chat_log: [{ at: 1, text: bad }] }));
+        refused('support.survey', survey({ comment: bad }));
+        refused('support.survey', survey({ items: [{ id: 1, rank: 1, comment: bad }] }));
+    }
+    for (const bad of ['\u007f', 'x\u007fy']) {
+        refused('support.submit', submission({ text: bad }));
+        refused('support.submit', report({ text: bad }));
+        refused('support.submit', submission({ chat_log: [{ at: null, text: bad }] }));
+        refused('support.survey', survey({ comment: bad }));
+        refused('support.survey', survey({ items: [{ id: 1, rank: 1, comment: bad }] }));
+    }
+    // C1 controls and other non-ASCII are text.
+    check('support.submit', submission({ text: 'a\u0085b c d' }));
+});
+
+test('a maximal valid submission, encoded as the realm sends it, stays under the message limit', (t) => {
+    // Among the characters a text may hold, '"' (like '\\', tab and line breaks) escapes to the
+    // most JSON bytes per UTF-8 byte: two. Non-ASCII is written as UTF-8, unescaped, by the
+    // realm's rapidjson Writer and by JSON.stringify alike. Names keep control characters, which
+    // escape to six bytes (\u0001).
+    const worst = '"';
+    const name = '\u0001'.repeat(48);
+    const request = {
+        ...envelope('support.submit', {
+            kind: 'report',
+            character: { id: '18446744073709551615', name },
+            text: worst.repeat(8000),
+            location: { map: 4294967295, x: -1.7976931348623157e308, y: -2.2250738585072014e-308, z: -Number.MAX_VALUE },
+            report: {
+                reason: 'inappropriate_battle_tag',
+                target: {
+                    character_id: '18446744073709551615',
+                    character_name: name,
+                    game_account_id: '9223372036854775807',
+                },
+            },
+            chat_log: Array(100).fill({ at: 4294967295, text: worst.repeat(512) }),
+        }, '9223372036854775807'),
+        realm: { namespace: 'n'.repeat(63), realm_uid: uid, pod_uid: uid, instance_id: uid },
+        generation: '9223372036854775807',
+    };
+    const body = Buffer.from(JSON.stringify(request));
+    t.diagnostic(`maximal submission: ${body.length} bytes of ${LIMIT}`);
+    assert.ok(body.length < LIMIT, `${body.length} bytes`);
+    support.validate(validateEnvelope(body, properties));
+    // One character more anywhere in a text is refused, not dropped.
+    refused('support.submit', { ...request.arguments, text: worst.repeat(8001) });
+    // What bounds it is the control rule: with control characters (six bytes each) the same
+    // submission would pass the limit and be dropped without an answer.
+    const control = {
+        ...request,
+        arguments: {
+            ...request.arguments,
+            text: '\u0001'.repeat(8000),
+            chat_log: Array(100).fill({ at: 4294967295, text: '\u0001'.repeat(512) }),
+        },
+    };
+    const oversized = Buffer.byteLength(JSON.stringify(control));
+    t.diagnostic(`with control characters: ${oversized} bytes`);
+    assert.ok(oversized > LIMIT);
+    refused('support.submit', control.arguments);
 });
 
 test('a summary is the first line of the text, cut to 160 characters', () => {
