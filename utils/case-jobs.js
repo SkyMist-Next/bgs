@@ -9,10 +9,10 @@
 //   reply, note, escalation or assignment starts the period again. A player's submission makes
 //   the case `open`, so an `answered` case has had nothing from the player since.
 // - Retention: SUPPORT_RETENTION_DAYS after a case closed, and after every sanction naming it
-//   ended (COALESCE(lifted_at, expires_at)), the content is deleted: each event's `body` and
-//   `attachment`, the case's `contact` and `summary`. `content_deleted_at` is stamped; the rest
-//   of the case row and the events' `details` stay. A sanction in force, a permanent one
-//   included, keeps the content.
+//   ended (SANCTION_END below), the content is deleted: each event's `body` and `attachment`,
+//   the case's `contact` and `summary`. `content_deleted_at` is stamped; the rest of the case
+//   row and the events' `details` stay. A sanction in force, a permanent one included, keeps
+//   the content.
 //
 // ADR 0003: ids are selected with a plain read, then each case is changed by primary key in a
 // transaction of its own, on that transaction's connection only, with the case row locked and
@@ -64,19 +64,34 @@ const APPEND_EXPIRED = deadline(WRITE_DEADLINE_S, `INSERT INTO support_case_even
     (case_id, kind, author, account_id, staff_member_id, details, created_at)
     VALUES (?, 'change', 'system', NULL, NULL, ?, ?)`);
 
-// A sanction naming the case keeps its content while it has not ended, or ended at the cutoff or
-// later. A NULL end is a sanction never lifted and without expiry: permanent.
-const KEEPS = `(COALESCE(s.lifted_at, s.expires_at) IS NULL
-    OR COALESCE(s.lifted_at, s.expires_at) >= ?)`;
+// When a sanction `s` ends, for the retention rule (pinned on SkyMist-Next/bgs#32 after the
+// review of #36), with `r` the sanction that replaced it (LEFT JOIN on s.replaced_by):
+// - lifted: lifted_at;
+// - replaced: when the replacing sanction was issued; its own issued_at if that row is missing;
+// - a warning: when it was issued (a warning is never in force);
+// - otherwise expires_at; none means it never ends.
+// Where several apply (lifted and replaced, say) the earliest counts. MariaDB's LEAST is NULL
+// when any argument is, so an end that does not apply is NEVER, and a sanction whose ends are
+// all NEVER never ends. One definition for the selection and the re-check under the lock.
+const NEVER = "CAST('9999-12-31 23:59:59.999' AS DATETIME(3))";
+const SANCTION_END = `LEAST(
+        COALESCE(s.lifted_at, ${NEVER}),
+        IF(s.replaced_by IS NULL, ${NEVER}, COALESCE(r.issued_at, s.issued_at)),
+        IF(s.kind = 'warning', s.issued_at, COALESCE(s.expires_at, ${NEVER})))`;
+// The sanctions naming a case, each with the row that replaced it (by primary key).
+const NAMING = 'sanctions s LEFT JOIN sanctions r ON r.id = s.replaced_by';
+// A sanction keeps the case's content while it has not ended, or ended at the cutoff or later.
+const KEEPS = `${SANCTION_END} >= ?`;
 // support_cases_closed (closed_at); sanctions_case (case_id) for the sanction rule.
 const SELECT_RETAINED = deadline(SELECT_DEADLINE_S, `SELECT c.id FROM support_cases c
     WHERE c.closed_at < ? AND c.content_deleted_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM sanctions s WHERE s.case_id = c.id AND ${KEEPS})
+    AND NOT EXISTS (SELECT 1 FROM ${NAMING} WHERE s.case_id = c.id AND ${KEEPS})
     ORDER BY c.closed_at, c.id LIMIT ?`);
 const LOCK_CLOSED = deadline(LOCK_DEADLINE_S, `SELECT state = 'closed' AND closed_at < ?
     AND content_deleted_at IS NULL AS due FROM support_cases WHERE id = ? FOR UPDATE`);
-// A locking read: it waits for a sanction naming the case that is written but not committed.
-const SANCTION_KEEPS = deadline(LOCK_DEADLINE_S, `SELECT s.id FROM sanctions s
+// A locking read: it waits for a sanction naming the case that is written but not committed,
+// and for a replacement or lift of one that is, since both change when it ends.
+const SANCTION_KEEPS = deadline(LOCK_DEADLINE_S, `SELECT s.id FROM ${NAMING}
     WHERE s.case_id = ? AND ${KEEPS} LIMIT 1 LOCK IN SHARE MODE`);
 // Every event writer locks the case row first, and this transaction holds it: the plain read
 // sees every event of the case. It moves on by id, so each event is read once.
@@ -415,6 +430,7 @@ module.exports = {
     SELECT_DEADLINE_S,
     LOCK_DEADLINE_S,
     WRITE_DEADLINE_S,
+    SANCTION_END,
     statements: {
         SELECT_ANSWERED,
         SELECT_RETAINED,
