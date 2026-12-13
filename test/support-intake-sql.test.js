@@ -513,7 +513,10 @@ test('a report joins the reported account\'s report case and tells the reporter 
     await staffClose(f, row.id, stamp(f.clock.now + 1000));
     f.clock.now += 2000;
     assert.deepEqual(await f.call('support.submit', report('1002')), { case_id: null });
-    assert.equal((await f.cases()).length, 2);
+    const reopened = await f.cases();
+    assert.equal(reopened.length, 2);
+    // Without text, the summary names the reason and the reported character.
+    assert.equal(reopened[1].summary, 'spam: Spammer');
 });
 
 test('help submissions are limited to 10 in a rolling hour, joins included', mariadb, async (t) => {
