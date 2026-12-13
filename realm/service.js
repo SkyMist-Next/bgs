@@ -11,6 +11,7 @@ const { blocked, privilege, checkIP } = require('../utils/admin-state');
 const { readLease } = require('./sessions');
 const { requireProof, wireProof, metadata } = require('../utils/authenticator');
 const { licenseIndex } = require('../utils/wow-license');
+const support = require('./support');
 
 class RealmService {
     constructor({ models, store, realmDirectory, clock = Date.now }) {
@@ -664,7 +665,13 @@ class RealmService {
                 result,
             };
         }
+        const supportOperation = support.OPERATIONS.has(request.operation);
+        if (supportOperation) {
+            // Refused arguments are answered (INVALID_SUBMISSION), before any SQL.
+            support.validate(request);
+        }
         const response = await this.models.sequelize.transaction(
+            supportOperation ? { isolationLevel: support.ISOLATION } : {},
             async (transaction) => {
                 const args = request.arguments,
                     gameWhere = { game_account_id: request.game_account_id };
@@ -689,7 +696,9 @@ class RealmService {
                     throw new Failure('IDEMPOTENCY_CONFLICT');
                 }
                 if (old.response !== null) {
-                    return json(old.response);
+                    return supportOperation
+                        ? support.present(this, request, json(old.response), transaction)
+                        : json(old.response);
                 }
                 if (Date.parse(request.deadline) <= this.clock()) {
                     throw new Failure('DEADLINE_EXPIRED');
@@ -873,6 +882,13 @@ class RealmService {
                             items,
                             next: items.length === args.limit ? items.at(-1).realm_id : null,
                         };
+                    } else if (supportOperation) {
+                        result = await support.execute(
+                            this,
+                            request,
+                            policy,
+                            transaction,
+                        );
                     } else if (request.operation === 'characters.summary') {
                         await this.models.GameAccountCharacters.upsert(
                             {
@@ -898,9 +914,16 @@ class RealmService {
                     { response },
                     { where: outcomeWhere, transaction },
                 );
-                return response;
+                return supportOperation
+                    ? support.present(this, request, response, transaction)
+                    : response;
             },
-        );
+        ).catch((error) => {
+            if (supportOperation && support.busy(error)) {
+                throw new Failure('SUPPORT_BUSY', true);
+            }
+            throw error;
+        });
         return request.operation === 'client.join'
             ? require('./handoff').hydrate(this, request, response)
             : response;
