@@ -37,3 +37,13 @@ Social relationships belong to Battle.net accounts and span the licenses, builds
 **Realm-list ticket** — A five-minute ticket that binds one client session and game account to a realm-list view and that build's join rules.
 
 **Realm join ticket** — The 60-second ticket that the realm process claims to open a world session lease.
+
+## Support
+
+Cases are shared with `admin`; Case and Submission are worded as in its glossary. "Ticket" is avoided for cases: in BGS it already names the login, realm-list and realm join tickets.
+
+**Case** — One player problem that staff work on, belonging to a Battle.net account and holding everything said and done about it. _Avoid_: Ticket, issue, request.
+
+**Submission** — Something a player sent that opens or joins a case, such as an in-game help request, a bug or a report about another player. _Avoid_: Ticket, report.
+
+**Timeline** — Everything said and done about a case, in order: each submission, staff reply, staff note, survey answer and change, with who made it and when. _Avoid_: History, thread, conversation.
