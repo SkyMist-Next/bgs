@@ -475,11 +475,13 @@ async function recordSurvey(service, request, policy, transaction) {
     const [row] = await select(
         service,
         transaction,
-        `SELECT state, closed_at >= $since AS recent FROM support_cases
-        WHERE id = $id FOR UPDATE`,
+        `SELECT state, closed_at >= $since AS recent,
+            content_deleted_at IS NOT NULL AS deleted
+        FROM support_cases WHERE id = $id FOR UPDATE`,
         { id: last.id, since },
     );
-    if (row.state !== 'closed' || !Number(row.recent)) {
+    // After retention deleted a case's content, no text is added to it.
+    if (row.state !== 'closed' || !Number(row.recent) || Number(row.deleted)) {
         return { recorded: false };
     }
     // One survey per close: another for the same close is not recorded.
