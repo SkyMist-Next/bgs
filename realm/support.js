@@ -550,6 +550,12 @@ async function delivered(service, request, policy, transaction) {
     return {};
 }
 // A read: it locks nothing. Its journaled result names the events whose text it shows.
+//
+// The case, its latest submission and its latest reply come from one statement, so from one
+// snapshot: under READ COMMITTED each statement reads its own, and a submission from another game
+// account of the account committed between separate reads would pair an answered state and its
+// reply with the submission that reopened the case. The texts present() reads later by event ID
+// do not change, except to NULL by retention.
 async function status(service, request, policy, transaction) {
     const accountId = policy.account_id;
     const [oldest] = await select(
@@ -562,52 +568,42 @@ async function status(service, request, policy, transaction) {
     const [row] = await select(
         service,
         transaction,
-        `SELECT CAST(id AS CHAR) AS id, state, ${iso('opened_at')} AS opened_at,
-            ${iso('updated_at')} AS updated_at, assigned_to IS NOT NULL AS assigned, escalation
-        FROM support_cases WHERE open_slot = $slot`,
-        { slot: 'help:' + accountId },
+        `SELECT CAST(c.id AS CHAR) AS id, c.state, ${iso('c.opened_at')} AS opened_at,
+            ${iso('c.updated_at')} AS updated_at, c.assigned_to IS NOT NULL AS assigned,
+            c.escalation,
+            (SELECT CAST(s.id AS CHAR) FROM support_case_events s
+                WHERE s.case_id = c.id AND s.kind = 'submission' AND s.author = 'player'
+                    AND s.account_id = $account
+                ORDER BY s.id DESC LIMIT 1) AS text_event_id,
+            CAST(r.id AS CHAR) AS reply_id, ${iso('r.created_at')} AS reply_created_at,
+            r.delivered_at IS NOT NULL AS reply_delivered
+        FROM support_cases c
+        LEFT JOIN support_case_events r ON c.state = 'answered' AND r.id = (
+            SELECT l.id FROM support_case_events l WHERE l.case_id = c.id AND l.kind = 'reply'
+            ORDER BY l.id DESC LIMIT 1)
+        WHERE c.open_slot = $slot`,
+        { slot: 'help:' + accountId, account: accountId },
     );
     if (!row) {
         return { case: null, oldest_open_at: oldest.at };
-    }
-    const [latest] = await select(
-        service,
-        transaction,
-        `SELECT CAST(id AS CHAR) AS id FROM support_case_events
-        WHERE case_id = $id AND kind = 'submission' AND author = 'player'
-            AND account_id = $account
-        ORDER BY support_case_events.id DESC LIMIT 1`,
-        { id: row.id, account: accountId },
-    );
-    let reply = null;
-    if (row.state === 'answered') {
-        const [found] = await select(
-            service,
-            transaction,
-            `SELECT CAST(id AS CHAR) AS id, ${iso('created_at')} AS created_at,
-                delivered_at IS NOT NULL AS delivered
-            FROM support_case_events WHERE case_id = $id AND kind = 'reply'
-            ORDER BY support_case_events.id DESC LIMIT 1`,
-            { id: row.id },
-        );
-        reply = found
-            ? {
-                event_id: found.id,
-                created_at: found.created_at,
-                delivered: Boolean(Number(found.delivered)),
-            }
-            : null;
     }
     return {
         case: {
             case_id: row.id,
             state: row.state,
-            text_event_id: latest?.id ?? null,
+            text_event_id: row.text_event_id ?? null,
             opened_at: row.opened_at,
             updated_at: row.updated_at,
             assigned: Boolean(Number(row.assigned)),
             escalation: Number(row.escalation),
-            reply,
+            reply:
+                row.reply_id === null
+                    ? null
+                    : {
+                        event_id: row.reply_id,
+                        created_at: row.reply_created_at,
+                        delivered: Boolean(Number(row.reply_delivered)),
+                    },
         },
         oldest_open_at: oldest.at,
     };

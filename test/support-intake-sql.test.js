@@ -926,6 +926,71 @@ test('account rows are locked before case rows; other operations keep their tran
     shapes.forEach((shape, i) => assert.match(policy[i], shape));
 });
 
+// Runs `interleave` once, right after (or before) the first statement of `operation` that reads
+// the account's help case by its open slot: where the reads of support.status used to split.
+function interleaveStatus(f, interleave, { before = false } = {}) {
+    const sequelize = f.models.sequelize;
+    const query = sequelize.query;
+    let armed = true;
+    sequelize.query = async function (sql, options) {
+        const hit =
+            armed &&
+            typeof sql === 'string' &&
+            /FROM support_cases[\s\S]*open_slot = \$slot/.test(sql) &&
+            !sql.includes('FOR UPDATE');
+        if (hit) {
+            armed = false;
+        }
+        if (hit && before) {
+            await interleave();
+        }
+        const result = await query.call(this, sql, options);
+        if (hit && !before) {
+            await interleave();
+        }
+        return result;
+    };
+    return () => {
+        sequelize.query = query;
+    };
+}
+
+test('the status reads its case from one snapshot while another game account submits', mariadb, async (t) => {
+    for (const before of [false, true]) {
+        const f = await fixture(t);
+        const { case_id: caseId } = await f.call('support.submit', submission({ text: 'first' }));
+        const replyId = await staffReply(f, caseId, 'Try /unstuck', stamp(START + 500));
+        f.clock.now += 1000;
+        // The same Battle.net account submits from its other game account, which reopens the
+        // case, while the status of the first game account is being read.
+        const restore = interleaveStatus(
+            f,
+            () => f.call('support.submit', submission({ text: 'second' }), { game: '1011' }),
+            { before },
+        );
+        const status = f.request('support.status', {});
+        let response;
+        try {
+            response = await f.service.execute(status);
+        } finally {
+            restore();
+        }
+        const shown = response.result.case;
+        assert.equal((await f.cases())[0].state, 'open');
+        if (before) {
+            assert.deepEqual([shown.state, shown.text, shown.reply], ['open', 'second', null]);
+        } else {
+            // The snapshot before the submission: answered, its reply and the earlier text.
+            assert.deepEqual(
+                [shown.state, shown.text, shown.reply?.event_id, shown.reply?.text],
+                ['answered', 'first', replyId, 'Try /unstuck'],
+            );
+        }
+        // The journal keeps the same answer.
+        assert.deepEqual(await f.service.execute(status), response);
+    }
+});
+
 test('two help submissions of one account racing for the slot: one case, two submissions', mariadb, async (t) => {
     const f = await fixture(t);
     const holder = await holdAccount(f, '101');

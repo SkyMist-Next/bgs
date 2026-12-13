@@ -986,7 +986,12 @@ whether a staff member holds it; `reply` the latest staff `reply` when the case
 is `answered` (`{event_id, text, created_at, delivered}`), else `null`. Notes
 are never shown, nor another account's case, nor a report case (the reported
 player has none to see). `oldest_open_at` is the oldest `updated_at` among
-`open` help cases of all accounts (the queue's order), or `null`.
+`open` help cases of all accounts (the queue's order), or `null`. The case,
+its latest submission and its latest reply are read in one statement, so from
+one snapshot: a submission from another game account of the account, committed
+meanwhile, is either wholly in the answer (`open`, no reply, its text) or not at
+all (`answered`, the reply, the earlier text). Their texts are then read by
+event ID.
 
 **Text.** A submission's text, chat log, character names and survey comments
 are personal data. They are stored only in the case tables and sent to MariaDB
