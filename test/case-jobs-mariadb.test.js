@@ -109,12 +109,23 @@ const eventsOf = async (db, id) =>
         // MariaDB's JSON is LONGTEXT with a check: the driver returns text.
         details: typeof event.details === 'string' ? JSON.parse(event.details) : event.details,
     }));
-const sanction = (db, caseId, { expires = null, lifted = null, account = 1 } = {}) =>
-    db.query(
-        `INSERT INTO sanctions (kind, account_id, case_id, origin, issued_by, issued_at, expires_at,
-            lifted_at, reason)
-        VALUES ('account-ban', ?, ?, 'staff', 'staff:1', ?, ?, ?, 'x')`,
-        { replacements: [account, caseId, ago(600), expires, lifted] },
+const sanction = async (
+    db,
+    caseId,
+    { expires = null, lifted = null, account = 1, issued = ago(600), kind = 'account-ban', replacedBy = null } = {},
+) =>
+    String(
+        (
+            await db.query(
+                `INSERT INTO sanctions (kind, account_id, case_id, origin, issued_by, issued_at,
+                    expires_at, lifted_at, replaced_by, reason)
+                VALUES (?, ?, ?, 'staff', 'staff:1', ?, ?, ?, ?, 'x')`,
+                {
+                    replacements: [kind, account, caseId, issued, expires, lifted, replacedBy],
+                    type: 'INSERT',
+                },
+            )
+        )[0],
     );
 const jobs = (sequelize, options = {}) =>
     new CaseJobs({ sequelize, logger: quiet(), now: () => NOW, pause: 0, ...options });
@@ -286,6 +297,89 @@ test('MariaDB: retention deletes content past the period and keeps what a sancti
         replacements: [utc(NOW - 365 * DAY), utc(NOW - 365 * DAY), 100],
     });
     assert.deepEqual(selected, []);
+});
+
+test('MariaDB: a replaced sanction ends when its replacement was issued, a warning when it was issued', mariadb, async (t) => {
+    const { db } = await database(t);
+    const closed = () => insertCase(db, { state: 'closed', closed_at: ago(400), updated_at: ago(400) });
+    const cases = {
+        // Deleted.
+        replacedLongAgo: await closed(),
+        replacementSameCaseEnded: await closed(),
+        replacementMissingOld: await closed(),
+        warningOld: await closed(),
+        liftedRecentlyReplacedLongAgo: await closed(),
+        liftedLongAgoReplacedRecently: await closed(),
+        // Kept.
+        replacedRecently: await closed(),
+        replacementSameCase: await closed(),
+        replacementMissingRecent: await closed(),
+        warningRecent: await closed(),
+        liftedRecentlyReplacedRecently: await closed(),
+    };
+    // A permanent ban naming the case, replaced by a ban issued at `issued` that names `names`.
+    const replaced = async (caseId, issued, { names = null, expires = null, lifted = null } = {}) => {
+        const replacement = await sanction(db, names, { issued, expires });
+        await sanction(db, caseId, { replacedBy: replacement, lifted });
+    };
+    await replaced(cases.replacedLongAgo, ago(400));
+    await replaced(cases.replacedRecently, ago(10));
+    // The replacement names the same case: its own end decides.
+    await replaced(cases.replacementSameCase, ago(400), { names: cases.replacementSameCase });
+    await replaced(cases.replacementSameCaseEnded, ago(450), {
+        names: cases.replacementSameCaseEnded,
+        expires: ago(400),
+    });
+    // replaced_by names a row that does not exist: the replaced sanction's own issued_at.
+    await sanction(db, cases.replacementMissingOld, { issued: ago(400), replacedBy: '999999' });
+    await sanction(db, cases.replacementMissingRecent, { issued: ago(10), replacedBy: '999998' });
+    // A warning has no expiry and is never in force.
+    await sanction(db, cases.warningOld, { kind: 'warning', issued: ago(400) });
+    await sanction(db, cases.warningRecent, { kind: 'warning', issued: ago(10) });
+    // Lifted and replaced: the earlier of the two ends counts.
+    await replaced(cases.liftedRecentlyReplacedLongAgo, ago(400), { lifted: ago(10) });
+    await replaced(cases.liftedLongAgoReplacedRecently, ago(10), { lifted: ago(400) });
+    await replaced(cases.liftedRecentlyReplacedRecently, ago(20), { lifted: ago(10) });
+
+    const deleted = [
+        'replacedLongAgo',
+        'replacementSameCaseEnded',
+        'replacementMissingOld',
+        'warningOld',
+        'liftedRecentlyReplacedLongAgo',
+        'liftedLongAgoReplacedRecently',
+    ];
+    const [selected] = await db.query(statements.SELECT_RETAINED, {
+        replacements: [ago(365), ago(365), 100],
+    });
+    assert.deepEqual(
+        selected.map((row) => String(row.id)).sort(),
+        deleted.map((name) => cases[name]).sort(),
+        'the selection applies the rule',
+    );
+    assert.equal(await jobs(db, { answeredDays: 0 }).deleteContent(), deleted.length);
+    for (const [name, id] of Object.entries(cases)) {
+        const row = await caseState(db, id);
+        assert.equal(row.content_deleted_at, deleted.includes(name) ? NOW_SQL : null, name);
+    }
+});
+
+test('MariaDB: a replacement committed after the selection keeps the content by the re-check', mariadb, async (t) => {
+    const { db } = await database(t);
+    // A ban naming the case, replaced long ago by a ban that names no case: the case is selected.
+    const id = await insertCase(db, { state: 'closed', closed_at: ago(400), updated_at: ago(400) });
+    const old = await sanction(db, null, { issued: ago(400) });
+    const named = await sanction(db, id, { replacedBy: old });
+    const held = gate(db, /SELECT c\.id FROM support_cases c/);
+    const running = jobs(db, { answeredDays: 0 }).deleteContent();
+    await held.arrived;
+    held.restore();
+    // Before the lock, the replacement is moved to one issued now: the sanction ended recently.
+    const recent = await sanction(db, null, { issued: NOW_SQL });
+    await db.query('UPDATE sanctions SET replaced_by = ? WHERE id = ?', { replacements: [recent, named] });
+    held.release();
+    assert.equal(await running, 0);
+    assert.equal((await caseState(db, id)).content_deleted_at, null);
 });
 
 test('MariaDB: each setting turned off with 0 changes nothing', mariadb, async (t) => {
@@ -552,22 +646,24 @@ test('MariaDB: each selection uses its index of the case tables', mariadb, async
             { replacements: chunk },
         );
     }
-    // Sanctions: a tenth of them name a case, some ended long ago, some in force.
+    // Sanctions: a tenth of them name a case, some ended long ago, some in force, every seventh
+    // replaced by the next one, every eleventh a warning.
     const ledger = [];
     for (let i = 0; i < 1500; i++) {
         ledger.push([
-            'account-ban',
+            i % 11 === 0 ? 'warning' : 'account-ban',
             100 + i,
             i % 10 === 0 ? 1 + i : null,
             'staff',
             'staff:1',
             ago(800),
             i % 3 === 0 ? null : ago(i % 2 ? 700 : 10),
+            i % 7 === 0 ? i + 2 : null,
         ]);
     }
     await db.query(
-        `INSERT INTO sanctions (kind, account_id, case_id, origin, issued_by, issued_at, expires_at)
-        VALUES ${ledger.map(() => '(?)').join(', ')}`,
+        `INSERT INTO sanctions (kind, account_id, case_id, origin, issued_by, issued_at, expires_at,
+            replaced_by) VALUES ${ledger.map(() => '(?)').join(', ')}`,
         { replacements: ledger },
     );
     // Timelines: three events for each of the first thousand cases.
@@ -602,6 +698,10 @@ test('MariaDB: each selection uses its index of the case tables', mariadb, async
     assert.equal(retention[0].type, 'range');
     const sanctions = retention.find((row) => row.table === 's');
     assert.equal(sanctions?.key, 'sanctions_case');
+    // The replacing sanction is read by primary key, one row per sanction naming a case.
+    const replacing = retention.find((row) => row.table === 'r');
+    assert.equal(replacing?.key, 'PRIMARY');
+    assert.equal(replacing?.type, 'eq_ref');
     // The locked steps go by primary key.
     for (const [sql, replacements] of [
         [statements.LOCK_ANSWERED, [cutoff, 1]],
