@@ -442,6 +442,15 @@ function validate(body, properties, now = Date.now()) {
                 id(args.last_character);
             }
             break;
+        case 'support.submit':
+        case 'support.status':
+        case 'support.withdraw':
+        case 'support.resolve':
+        case 'support.survey':
+        case 'support.delivered':
+            // The service checks these arguments and answers a refusal with
+            // INVALID_SUBMISSION, so the realm can tell the player (bgs#30).
+            break;
         default:
             throw new Failure('UNSUPPORTED_OPERATION');
     }
