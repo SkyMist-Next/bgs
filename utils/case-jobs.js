@@ -79,9 +79,10 @@ const LOCK_CLOSED = deadline(LOCK_DEADLINE_S, `SELECT state = 'closed' AND close
 const SANCTION_KEEPS = deadline(LOCK_DEADLINE_S, `SELECT s.id FROM sanctions s
     WHERE s.case_id = ? AND ${KEEPS} LIMIT 1 LOCK IN SHARE MODE`);
 // Every event writer locks the case row first, and this transaction holds it: the plain read
-// sees every event of the case.
+// sees every event of the case. It moves on by id, so each event is read once.
 const SELECT_CONTENT = deadline(SELECT_DEADLINE_S, `SELECT id FROM support_case_events
-    WHERE case_id = ? AND (body IS NOT NULL OR attachment IS NOT NULL) ORDER BY id LIMIT ?`);
+    WHERE case_id = ? AND id > ? AND (body IS NOT NULL OR attachment IS NOT NULL)
+    ORDER BY id LIMIT ?`);
 const CLEAR_EVENTS = deadline(WRITE_DEADLINE_S, `UPDATE support_case_events
     SET body = NULL, attachment = NULL WHERE id IN (?)`);
 // updated_at stays: it orders the staff queue, and deleting old content is not activity on the case.
@@ -326,22 +327,19 @@ class CaseJobs {
             if (keeping.length) {
                 return false;
             }
-            for (;;) {
+            for (let after = 0n; ;) {
                 const events = await this.query(
                     transaction,
                     SELECT_CONTENT,
-                    [caseId, this.eventBatch],
+                    [caseId, after, this.eventBatch],
                     QueryTypes.SELECT,
                 );
-                if (events.length) {
-                    await this.query(
-                        transaction,
-                        CLEAR_EVENTS,
-                        [events.map((event) => id(event.id))],
-                        QueryTypes.BULKUPDATE,
-                    );
+                const ids = events.map((event) => id(event.id));
+                if (ids.length) {
+                    await this.query(transaction, CLEAR_EVENTS, [ids], QueryTypes.BULKUPDATE);
+                    after = ids.at(-1);
                 }
-                if (events.length < this.eventBatch) {
+                if (ids.length < this.eventBatch) {
                     break;
                 }
             }

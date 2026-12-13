@@ -570,7 +570,21 @@ test('MariaDB: each selection uses its index of the case tables', mariadb, async
         VALUES ${ledger.map(() => '(?)').join(', ')}`,
         { replacements: ledger },
     );
-    await db.query('ANALYZE TABLE support_cases, sanctions');
+    // Timelines: three events for each of the first thousand cases.
+    for (let first = 1; first <= 1000; first += 250) {
+        const events = [];
+        for (let caseId = first; caseId < first + 250; caseId++) {
+            for (let n = 0; n < 3; n++) {
+                events.push([caseId, 'submission', 'player', `text ${n}`, ago(10)]);
+            }
+        }
+        await db.query(
+            `INSERT INTO support_case_events (case_id, kind, author, body, created_at)
+            VALUES ${events.map(() => '(?)').join(', ')}`,
+            { replacements: events },
+        );
+    }
+    await db.query('ANALYZE TABLE support_cases, sanctions, support_case_events');
     const explain = async (sql, replacements) =>
         (await db.query('EXPLAIN ' + sql.replace(/^SET STATEMENT [^ ]+ FOR\s+/, ''), { replacements }))[0];
     const cutoff = ago(7);
@@ -596,7 +610,7 @@ test('MariaDB: each selection uses its index of the case tables', mariadb, async
         const [plan] = await explain(sql.replace(/ FOR UPDATE$/, ''), replacements);
         assert.ok(['const', 'eq_ref'].includes(plan.type), JSON.stringify(plan));
     }
-    const [events] = await explain(statements.SELECT_CONTENT, [1, 1000]);
+    const [events] = await explain(statements.SELECT_CONTENT, [1, 0, 1000]);
     assert.equal(events.key, 'support_case_events_case');
 });
 
