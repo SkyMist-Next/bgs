@@ -830,10 +830,20 @@ minutes, expiry first; several replicas may run them at once.
   already stamped is not selected again, and `admin` refuses to reopen it.
 - **Sanctions keep content.** A case named by a sanction (`sanctions.case_id`)
   keeps its content while any sanction naming it has not ended, and until
-  `SUPPORT_RETENTION_DAYS` after the last of them ended. A sanction ends at
-  `COALESCE(lifted_at, expires_at)`: a lift ends it early, and one never lifted
-  and without expiry (a permanent ban) keeps the content for good. Whichever
-  is later, the case's close or the last sanction's end, starts the period.
+  `SUPPORT_RETENTION_DAYS` after the last of them ended (pinned on
+  SkyMist-Next/bgs#32). A sanction ends:
+  - when it was lifted (`lifted_at`);
+  - when it was replaced (`replaced_by` set): at the `issued_at` of the
+    sanction that replaced it, or at its own `issued_at` if that row is
+    missing. A replacement that names the same case keeps the content by its
+    own end;
+  - a `warning`, when it was issued: a warning is never in force;
+  - otherwise at `expires_at`. A sanction with none of these never ends: a
+    permanent ban, never lifted or replaced, keeps the content for good.
+
+  Where several apply, such as a sanction lifted and replaced, the earliest
+  counts. Whichever is later, the case's close or the last sanction's end,
+  starts the period.
 - **A reopened case** is not `closed`, so retention leaves it alone; closing it
   again starts the period again.
 
@@ -859,8 +869,9 @@ How they run (ADR 0003):
   other changes lock only the case row and never an account row after it, so
   there is no cycle.
 - **Retention locks the case row only** (it does not touch the open slot),
-  then reads the sanctions naming the case with a shared lock, which waits for
-  a sanction written but not committed. It needs the case to be still closed,
+  then reads the sanctions naming the case, with the sanctions that replaced
+  them, under a shared lock, which waits for a sanction written, lifted or
+  replaced but not committed. It needs the case to be still closed,
   past the period, not yet stamped and kept by no sanction. A reopen in
   between wins; a reopen that comes while retention holds the case finds
   `content_deleted_at` set and is refused. Events are cleared by primary key,
@@ -878,7 +889,10 @@ How they run (ADR 0003):
 The retention selection reads every closed case older than the period in
 `support_cases_closed` order, the stamped ones included, until it has 500 to
 change. On a single MariaDB 11.4 node that took about 11 ms for 10,000 such
-cases, 110 ms for 100,000 and 550 ms for 400,000.
+cases, 110 ms for 100,000 and 550 ms for 400,000. The sanction rule is
+evaluated once per selection over the sanctions that name a case, each joined
+to the sanction that replaced it by primary key: about 1 µs per such sanction
+(8 ms more for 10,000, 90 ms more for 100,000, next to 100,000 old cases).
 
 ## Operator realm directory
 
