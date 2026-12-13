@@ -11,7 +11,8 @@
     "sanction-schema": 1,
     "login-history-schema": 1,
     "support-list-indexes": 1,
-    "case-schema": 1
+    "case-schema": 1,
+    "support-intake": 1
   },
   "requires": {
     "operator": {
