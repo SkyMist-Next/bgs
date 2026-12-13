@@ -953,7 +953,7 @@ RPC's `request_id`. Every change sets the case's `updated_at`.
 | `support.submit` `bug`, `suggestion` | always opens a case of that category | the same |
 | `support.withdraw` | the help case that is not closed: `closed`, outcome `withdrawn` | `change` `withdrawn` |
 | `support.resolve` | the `answered` help case: `closed`, outcome `resolved` | `change` `resolved` |
-| `support.survey` | the most recently closed help case, if it closed within the last 24 hours (inclusive) and has no survey since that close; else nothing and `recorded: false` | `survey` |
+| `support.survey` | the most recently closed help case, if it closed within the last 24 hours (inclusive), has no survey since that close and its content was not deleted by retention (`content_deleted_at` NULL); else nothing and `recorded: false` | `survey` |
 | `support.delivered` | nothing | stamps `delivered_at` on the reply, if it is a `reply` of a case of the caller's account and not stamped yet |
 
 A new case has `channel` `game`, `escalation` 1, no assignee, `realm_uid` the
@@ -964,7 +964,9 @@ submitting character; a report case has the reported game account and
 character. A `submission` stores the text in `body` and a non-empty chat log in
 `attachment` (the JSON array as sent). A `support.delivered` for another
 account's event, a note or an unknown ID answers `{}` as well and changes
-nothing.
+nothing. No text is added to a case after retention deleted its content:
+`support.survey` answers `recorded: false` for a case whose
+`content_deleted_at` is set.
 
 `details` of each event:
 

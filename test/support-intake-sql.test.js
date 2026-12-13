@@ -774,6 +774,26 @@ test('a survey joins the most recently closed help case within 24 hours of its c
     assert.equal((await g.events()).filter((e) => e.kind === 'survey').length, 0);
 });
 
+test('a survey records nothing on a case whose content retention deleted', mariadb, async (t) => {
+    const f = await fixture(t);
+    const { case_id: caseId } = await f.call('support.submit', submission());
+    await f.call('support.withdraw', {});
+    // Retention as bgs#32 writes it: body and attachment NULL, content_deleted_at stamped.
+    await f.sql.query(
+        'UPDATE support_case_events SET body = NULL, attachment = NULL WHERE case_id = ?',
+        [caseId],
+    );
+    await f.sql.query('UPDATE support_cases SET content_deleted_at = ? WHERE id = ?', [
+        stamp(START + 500),
+        caseId,
+    ]);
+    const before = [await f.cases(), await f.events()];
+    f.clock.now += 1000;
+    const answers = { main: 1, items: [{ id: 2, rank: 3, comment: 'late' }], comment: 'thanks' };
+    assert.deepEqual(await f.call('support.survey', { answers }), { recorded: false });
+    assert.deepEqual([await f.cases(), await f.events()], before);
+});
+
 test('delivered stamps a reply of the calling account\'s own case, once', mariadb, async (t) => {
     const f = await fixture(t);
     const { case_id: caseId } = await f.call('support.submit', submission());
