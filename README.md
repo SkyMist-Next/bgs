@@ -745,7 +745,7 @@ therefore best effort under load.
 It creates no rows. BGS writes what players do (the realm RPC's support
 operations, see "Support operations" under "Worldserver service API"; the
 Battle.net client's reports, see "Battle.net client reports" there) and the
-system jobs, `admin` what staff do.
+system jobs (see "Case expiry and retention" below), `admin` what staff do.
 
 `support_cases` holds one row per case:
 
@@ -801,6 +801,84 @@ Every writer, BGS and `admin`, follows these rules:
   sets `open` to `answered`.
 - Retention sets `body` and `attachment` to NULL and stamps
   `content_deleted_at`. The case row and `details` stay.
+
+### Case expiry and retention
+
+Two jobs change cases on their own (SkyMist-Next/bgs#32). Each authentication
+worker runs them once an hour, first after a random delay of one to sixty-one
+minutes, expiry first; several replicas may run them at once.
+
+- **Expiry.** A case that has been `answered` for `SUPPORT_ANSWERED_DAYS`
+  (default 7) is closed with outcome `resolved`. The period runs from the
+  case's `updated_at`, its last change. A player's submission makes the case
+  `open`, so an `answered` case has had nothing from the player since; any
+  staff change (a reply, a note, an escalation, an assignment) sets
+  `updated_at` and so starts the period again. The case gets `state` `closed`,
+  `outcome` `resolved`, `closed_at` and `updated_at`, which frees the account's
+  open slot. One event is appended: `kind` `change`, `author` `system`, no
+  account, staff member or request ID, and `details`
+  `{"change": "expired", "outcome": "resolved", "days": <the setting>, "since":
+  <the updated_at it was measured from, ISO 8601 UTC>}`.
+- **Retention.** `SUPPORT_RETENTION_DAYS` (default 365) after a case closed, its
+  content is deleted: `body` and `attachment` of every event become NULL,
+  `contact` becomes NULL and `summary` becomes `''` (it is cut from the
+  player's own text, and the column is NOT NULL). `content_deleted_at` is
+  stamped. The rest of the case row (who, category, outcome, times, character,
+  assignment) and every event's `details`, kind, author and times stay.
+  `updated_at` does not move and no event is appended: `updated_at` orders the
+  staff queue, and deleting old content is not activity on the case. A case
+  already stamped is not selected again, and `admin` refuses to reopen it.
+- **Sanctions keep content.** A case named by a sanction (`sanctions.case_id`)
+  keeps its content while any sanction naming it has not ended, and until
+  `SUPPORT_RETENTION_DAYS` after the last of them ended. A sanction ends at
+  `COALESCE(lifted_at, expires_at)`: a lift ends it early, and one never lifted
+  and without expiry (a permanent ban) keeps the content for good. Whichever
+  is later, the case's close or the last sanction's end, starts the period.
+- **A reopened case** is not `closed`, so retention leaves it alone; closing it
+  again starts the period again.
+
+Both settings take a whole number of days up to 36500; unset or empty means
+the default and `0` turns that job off. Any other value also turns that job
+off and logs one error at startup, as `LOGIN_HISTORY_DAYS` does: a typo never
+deletes content early, since deletion cannot be undone.
+
+How they run (ADR 0003):
+
+- Each job selects up to 500 case IDs with a plain read, outside any
+  transaction: expiry on the `support_cases_queue` index (`state`, then
+  `updated_at` checked in the index), retention on `support_cases_closed` with
+  `sanctions_case` for the sanction rule. Then each case is changed in a
+  transaction of its own, by primary key, on that transaction's connection
+  only, and checked again under its lock.
+- **Expiry locks the account row, then the case row**, the order of a realm
+  submission and of `admin`'s reopen. It needs the case to be still `answered`
+  and still older than the period; a submission that reopened the case, or any
+  staff change since the selection, wins and the case is skipped. A submission
+  that comes while expiry holds the case waits on the account row and then
+  finds the case closed, so it opens a new case in the freed slot. `admin`'s
+  other changes lock only the case row and never an account row after it, so
+  there is no cycle.
+- **Retention locks the case row only** (it does not touch the open slot),
+  then reads the sanctions naming the case with a shared lock, which waits for
+  a sanction written but not committed. It needs the case to be still closed,
+  past the period, not yet stamped and kept by no sanction. A reopen in
+  between wins; a reopen that comes while retention holds the case finds
+  `content_deleted_at` set and is refused. Events are cleared by primary key,
+  1000 per statement, in the case's transaction.
+- A job stops when the SQL pool has waiters or no idle connection, when the
+  worker stops, after a short batch, and after a full batch of which no case
+  changed (other writers won them); it pauses 250 ms between batches. Each
+  statement carries a MariaDB deadline (`SET STATEMENT max_statement_time`):
+  5 s for the selections and the locks, 15 s for the writes. A deadlock or a
+  statement stopped at its deadline rolls back that case and ends the run; the
+  next hour retries. A deadline is logged at most once a day.
+- The jobs log counts only (`Support cases expired`, `Support case content
+  deleted`) and failures with the error class and code, never case content.
+
+The retention selection reads every closed case older than the period in
+`support_cases_closed` order, the stamped ones included, until it has 500 to
+change. On a single MariaDB 11.4 node that took about 11 ms for 10,000 such
+cases, 110 ms for 100,000 and 550 ms for 400,000.
 
 ## Operator realm directory
 
