@@ -315,36 +315,42 @@ test('a real timer does not keep the process alive', () => {
     }
 });
 
-test('a failed run is logged with its class and code only, and the next run is scheduled', async (t) => {
+test('a failed job is logged with its class and code only, the other job still runs, and the next run is scheduled', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const logs = [];
     const job = new CaseJobs({
         sequelize: {},
-        logger: { info: (message, fields) => logs.push({ message, ...fields }), error: (message, fields) => logs.push({ message, ...fields }) },
+        logger: {
+            info: (message, fields) => logs.push({ message, ...fields }),
+            error: (message, fields) => logs.push({ message, ...fields }),
+        },
         random: () => 0,
         minDelay: 10,
         interval: 100,
     });
-    let calls = 0;
-    job.run = async () => {
-        calls++;
-        if (calls === 1) {
+    let runs = 0;
+    job.expire = async () => {
+        runs++;
+        if (runs === 1) {
             throw failure('ER_LOCK_WAIT_TIMEOUT', 1205);
         }
-        return { expired: 2, deleted: 3 };
+        return 2;
     };
+    job.deleteContent = async () => 3;
     job.start();
     t.mock.timers.tick(10);
     await tick();
     t.mock.timers.tick(100);
     await tick();
     job.stop();
-    assert.equal(calls, 2);
+    assert.equal(runs, 2);
     assert.deepEqual(logs, [
-        { message: 'Support case job failed', errorName: 'SequelizeDatabaseError', code: 'ER_LOCK_WAIT_TIMEOUT', errno: 1205 },
+        { message: 'Support case job failed', job: 'expiry', errorName: 'SequelizeDatabaseError', code: 'ER_LOCK_WAIT_TIMEOUT', errno: 1205 },
+        { message: 'Support case content deleted', cases: 3 },
         { message: 'Support cases expired', expired: 2 },
         { message: 'Support case content deleted', cases: 3 },
     ]);
+    assert.doesNotMatch(JSON.stringify(logs), /SECRET|player@example/);
 });
 
 test('close waits for the current case a bounded time', async () => {
