@@ -24,11 +24,12 @@ async function main() {
             .filter((f) => f.endsWith('.js'))
             .sort();
         // Held back: the administration migration is exercised below, and these
-        // alter the tables it creates, so they run after it.
+        // alter or read the tables and columns it creates, so they run after it.
         const later = [
             '20261108000000-admin-request-list-index.js',
             '20261213000001-support-journal.js',
             '20261214000000-support-list-indexes.js',
+            '20261214000001-sanction-import.js',
         ];
         for (const file of files.filter(
             (f) => !f.startsWith('20261102') && !later.includes(f),
