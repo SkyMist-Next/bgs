@@ -25,6 +25,9 @@ function configuration(kind, env = process.env) {
         ipBansEnabled: env.BGS_IP_BANS_ENABLED !== 'false',
         // Validated once, at startup, by the server (utils/login-history.js).
         loginHistoryDays: env.LOGIN_HISTORY_DAYS,
+        // Validated once, at startup, by the server (utils/case-jobs.js).
+        supportAnsweredDays: env.SUPPORT_ANSWERED_DAYS,
+        supportRetentionDays: env.SUPPORT_RETENTION_DAYS,
         env,
         environment: env.NODE_ENV,
         database,

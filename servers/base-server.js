@@ -4,6 +4,7 @@ const { deadline } = require('../utils/deadline');
 const { dependencyProbe } = require('../utils/dependency-probe');
 const { failureDetail } = require('../utils/failure-detail');
 const { LoginHistory, retentionDays } = require('../utils/login-history');
+const { CaseJobs, answeredDays, caseRetentionDays } = require('../utils/case-jobs');
 
 class BaseServer {
     constructor({
@@ -229,6 +230,14 @@ class BaseServer {
                 if (!retention.valid) {
                     logger?.error('LOGIN_HISTORY_DAYS is invalid; login history is off');
                 }
+                const answered = answeredDays(config.supportAnsweredDays);
+                if (!answered.valid) {
+                    logger?.error('SUPPORT_ANSWERED_DAYS is invalid; case expiry is off');
+                }
+                const caseRetention = caseRetentionDays(config.supportRetentionDays);
+                if (!caseRetention.valid) {
+                    logger?.error('SUPPORT_RETENTION_DAYS is invalid; case content retention is off');
+                }
                 this.dependencies.models = Object.assign(resource.value, {
                     realmDatabase: config.realmDatabase,
                     ipBansEnabled: config.ipBansEnabled !== false,
@@ -236,6 +245,12 @@ class BaseServer {
                         sequelize: resource.value.sequelize,
                         logger,
                         days: retention.days,
+                    }),
+                    caseJobs: new CaseJobs({
+                        sequelize: resource.value.sequelize,
+                        logger,
+                        answeredDays: answered.days,
+                        retentionDays: caseRetention.days,
                     }),
                 });
                 const sql = resource.value.sequelize;
@@ -453,6 +468,7 @@ class BaseServer {
         this.controller.abort(new Error('Server stopping'));
         clearTimeout(this.monitorTimer);
         this.dependencies.models?.loginHistory?.stopPruning();
+        this.dependencies.models?.caseJobs?.stop();
         // Admission is disabled synchronously, before awaiting any work.
         const admission = this.attempt('Stopping admission failed', () =>
             this.onStopAccepting(),
@@ -469,6 +485,10 @@ class BaseServer {
             // Bounded: in-flight history inserts and the current prune, before SQL closes.
             await this.attempt('Login history drain failed', () =>
                 this.dependencies.models?.loginHistory?.close(),
+            );
+            // Bounded: the case the jobs are changing, before SQL closes.
+            await this.attempt('Support case jobs drain failed', () =>
+                this.dependencies.models?.caseJobs?.close(),
             );
             await Promise.all(
                 [...this.resources].map((resource) => this.closeResource(resource)),
