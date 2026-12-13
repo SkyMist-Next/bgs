@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto');
 const { Op, Transaction, DataTypes } = require('sequelize');
 const defineModels = require('../models/socialgraph');
 const { SocialError } = require('./errors');
+const support = require('../realm/support');
 
 const MAX_ACCOUNT = 9223372036854775807n; // accounts.id is signed BIGINT.
 const MAX_COUNTER = 18446744073709551615n;
@@ -13,9 +14,11 @@ const LIMITS = Object.freeze({
     friends: 200,
     invitations: 100,
     blocks: 100,
-    reportsPerDay: 20,
+    // One limit with the realms' report submissions (realm/support.js, bgs#31).
+    reportsPerDay: support.LIMITS.report.count,
     pendingEvents: 1024,
 });
+const SPAM_SOURCES = new Set(['other', 'friend_invite', 'whisper', 'chat']);
 const CEILINGS = {
     friends: 1000,
     invitations: 500,
@@ -75,6 +78,25 @@ function text(value, bytes, code, empty = true) {
         fail(code);
     }
     return value;
+}
+// A player's text in a case: no control character other than tab and line breaks (bgs#30).
+function caseText(value, bytes, code) {
+    text(value, bytes, code);
+    if (support.control(value)) {
+        fail(code);
+    }
+    return value;
+}
+// The support case store a report writes to (bgs#31), on the report's transaction: the report
+// limit counted as the realms count it (social_reports plus realm report submissions), and the
+// open-or-join of the reported account's report case.
+function supportCases(sequelize) {
+    const service = { models: { sequelize } };
+    return {
+        count: (transaction, accountId, at) =>
+            support.count(service, transaction, accountId, support.LIMITS.report, at.getTime()),
+        file: (transaction, filing) => support.file(service, transaction, filing),
+    };
 }
 function friendshipKind(value) {
     if (value !== 'real_id' && value !== 'battle_tag') {
@@ -157,8 +179,10 @@ class SocialGraph {
         models,
         limits = {},
         now = () => new Date(),
+        cases = supportCases(sequelize),
     }) {
         this.sequelize = sequelize;
+        this.cases = cases;
         this.Account = Account;
         this.models = models || {
             ...defineModels(sequelize, DataTypes),
@@ -641,27 +665,94 @@ class SocialGraph {
         );
     }
 
-    async report({ actorId, targetId, operationId, reason, details = '' }) {
+    /**
+     * A report about targetId's account. It is stored in social_reports, as before, and is a
+     * submission to targetId's report case that is not closed, or opens one (bgs#31), in the
+     * same transaction: a failure of either fails both. The answer names neither the case nor
+     * whether the report opened it.
+     *
+     * gameAccountId is the reported game account; note the reporter's text (the case's body);
+     * quoted the reported text the client quotes, or null; spamSource where spam was seen, or null.
+     */
+    async report({
+        actorId,
+        targetId,
+        operationId,
+        reason,
+        details = '',
+        gameAccountId,
+        note = '',
+        quoted = null,
+        spamSource = null,
+    }) {
         text(reason, 64, 'INVALID_REPORT', false);
         text(details, 4096, 'INVALID_REPORT');
+        id(gameAccountId);
+        caseText(note, 4096, 'INVALID_REPORT');
+        if (quoted !== null) {
+            caseText(quoted, 4096, 'INVALID_REPORT');
+        }
+        if (spamSource !== null && !SPAM_SOURCES.has(spamSource)) {
+            fail('INVALID_REPORT');
+        }
         return this._mutate(
             'report',
-            { actorId, targetId, operationId, reason, details },
-            async ({ transaction, change, at }) => {
-                await this._capacity(
-                    this.models.SocialReport,
-                    {
-                        reporterId: actorId,
-                        createdAt: { [Op.gte]: new Date(at.getTime() - 86400000) },
-                    },
-                    this.limits.reportsPerDay,
-                    transaction,
-                    'REPORT_LIMIT',
-                );
+            {
+                actorId,
+                targetId,
+                operationId,
+                reason,
+                details,
+                gameAccountId,
+                note,
+                quoted,
+                spamSource,
+            },
+            async ({ transaction, accounts, change, at }) => {
+                // The reporter's account row is locked, so this count stays true until commit.
+                if (
+                    (await this.cases.count(transaction, actorId, at)) >=
+                    this.limits.reportsPerDay
+                ) {
+                    fail('REPORT_LIMIT');
+                }
                 const report = await this.models.SocialReport.create(
                     { reporterId: actorId, targetId, reason, details, createdAt: at },
                     { transaction },
                 );
+                // The target's account row is locked too: it serializes the open slot.
+                const battleTag = accounts.get(targetId).battleTag;
+                await this.cases.file(transaction, {
+                    category: 'report',
+                    subject: targetId,
+                    at: support.stamp(at.getTime()),
+                    opening: {
+                        game_account_id: gameAccountId,
+                        realm_uid: '',
+                        character_id: null,
+                        character_name: null,
+                        summary: support.reportSummary(note, reason, battleTag),
+                    },
+                    opened: { change: 'opened', kind: 'report', source: 'bnet' },
+                    submission: {
+                        account_id: actorId,
+                        request_id: operationId,
+                        body: note,
+                        attachment:
+                            quoted === null || quoted === ''
+                                ? null
+                                : JSON.stringify([{ at: null, text: quoted }]),
+                        details: {
+                            kind: 'report',
+                            source: 'bnet',
+                            report: {
+                                reason,
+                                target: { game_account_id: gameAccountId, battle_tag: battleTag },
+                                ...(spamSource === null ? {} : { spam_source: spamSource }),
+                            },
+                        },
+                    },
+                });
                 change(actorId, 'reports');
                 return { reportId: stored(report.id, MAX_COUNTER) };
             },

@@ -721,6 +721,11 @@ test('typed reports resolve the full parent, bind reporter ownership, and preser
         gameAccountId: '9',
         text: 'offending text',
     });
+    // What the reported account's case gets (bgs#31).
+    assert.deepEqual(
+        [report.gameAccountId, report.note, report.quoted, report.spamSource],
+        ['9', 'context', 'offending text', null],
+    );
     assert.equal(
         (await rpc(f.reports, 'SubmitReport', { ...request, agentId: handle }))
             .status,
@@ -743,6 +748,91 @@ test('typed reports resolve the full parent, bind reporter ownership, and preser
         ).status,
         0x11,
     );
+});
+
+test('a report names its spam source, and text with a control character is refused before the graph', async () => {
+    const f = setup();
+    const target = { id: 9, program: 0x576f57, region: 1 };
+    assert.equal(
+        (
+            await rpc(f.reports, 'SubmitReport', {
+                reportType: { spamReport: { target, source: 3 } },
+            })
+        ).status,
+        0,
+    );
+    assert.equal(
+        (
+            await rpc(f.reports, 'SubmitReport', {
+                reportType: { spamReport: { target } },
+            })
+        ).status,
+        0,
+    );
+    const reports = f.calls.filter((call) => call[0] === 'report').map((call) => call[1]);
+    assert.deepEqual(
+        reports.map((report) => [report.spamSource, report.note, report.quoted]),
+        [
+            ['whisper', '', null],
+            ['other', '', null],
+        ],
+    );
+    // Tab and line breaks are allowed; other C0 characters and DEL are not, in any text field.
+    assert.equal(
+        (
+            await rpc(f.reports, 'SubmitReport', {
+                reportType: { note: 'a\tb\r\nc', hackingReport: { target } },
+            })
+        ).status,
+        0,
+    );
+    for (const reportType of [
+        { note: 'bell\u0007', hackingReport: { target } },
+        { note: 'del\u007f', hackingReport: { target } },
+        { harassmentReport: { target, text: 'esc\u001b[31m' } },
+        { inappropriateBattleTagReport: { target, battleTag: 'Tag\u0001#1' } },
+    ]) {
+        assert.equal(
+            (await rpc(f.reports, 'SubmitReport', { reportType })).status,
+            0xafcb,
+        );
+    }
+    assert.equal(f.calls.filter((call) => call[0] === 'report').length, 3);
+});
+
+test('a failed report is answered as before and logs no bound parameter of its SQL', async () => {
+    const f = setup();
+    const logged = [];
+    f.reports.logger = { error: (value) => logged.push(value), debug() {} };
+    const target = { id: 9, program: 0x576f57, region: 1 };
+    const request = { reportType: { note: 'private note', harassmentReport: { target } } };
+    // A deadlock as Sequelize reports it: the statement and its parameters on the error.
+    f.graph.report = async () => {
+        const error = new Error('Deadlock found when trying to get lock');
+        error.name = 'SequelizeDatabaseError';
+        error.sql = 'INSERT INTO support_case_events (body) VALUES (?)';
+        error.parameters = ['private note'];
+        error.original = { code: 'ER_LOCK_DEADLOCK', errno: 1213, sql: error.sql };
+        throw error;
+    };
+    assert.equal((await rpc(f.reports, 'SubmitReport', request)).status, 0x1);
+    assert.equal(logged.length, 1);
+    assert.deepEqual(
+        { message: logged[0].message, ...logged[0] },
+        {
+            message: 'Report not stored',
+            errorName: 'SequelizeDatabaseError',
+            code: 'ER_LOCK_DEADLOCK',
+            errno: 1213,
+        },
+    );
+    assert.equal(JSON.stringify(logged[0]).includes('private'), false);
+    // Social failures keep their status.
+    f.graph.report = async () => {
+        throw new SocialError('REPORT_LIMIT');
+    };
+    assert.equal((await rpc(f.reports, 'SubmitReport', request)).status, 0xafd0);
+    assert.equal(logged.length, 1);
 });
 
 test('report sizes, mixed types and unknown custom contracts fail without storing a report', async () => {
