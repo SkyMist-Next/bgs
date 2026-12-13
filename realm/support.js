@@ -205,12 +205,16 @@ const iso = (column) =>
 const summary = (value) =>
     [...value.split(/\r\n|\r|\n/, 1)[0]].slice(0, SUMMARY_CHARACTERS).join('');
 
-// A report without text is summarized by its reason and the reported character (bgs#30).
+// A report without text is summarized by its reason and its target, cut the same way: the
+// reported character from a realm (bgs#30), the reported BattleTag from the Battle.net client
+// (bgs#31).
+const reportSummary = (text, reason, target) =>
+    text === ''
+        ? [...`${reason}: ${target}`].slice(0, SUMMARY_CHARACTERS).join('')
+        : summary(text);
 const opening = (args) =>
-    args.kind === 'report' && args.text === ''
-        ? [...`${args.report.reason}: ${args.report.target.character_name}`]
-            .slice(0, SUMMARY_CHARACTERS)
-            .join('')
+    args.kind === 'report'
+        ? reportSummary(args.text, args.report.reason, args.report.target.character_name)
         : summary(args.text);
 
 // Every ORDER BY names the qualified column: a result column with the same name, such as
@@ -357,9 +361,50 @@ async function submit(service, request, policy, transaction) {
     if ((await count(service, transaction, accountId, limit, now)) >= limit.count) {
         throw new Failure('SUPPORT_LIMIT');
     }
+    const caseId = await file(service, transaction, {
+        category: args.kind,
+        subject,
+        at,
+        opening: {
+            game_account_id: game,
+            realm_uid: request.realm.realm_uid,
+            character_id: character.id,
+            character_name: character.name,
+            summary: opening(args),
+        },
+        opened: changeDetails(request, 'opened', { kind: args.kind }),
+        submission: {
+            account_id: accountId,
+            request_id: request.request_id,
+            body: args.text,
+            attachment: args.chat_log.length ? JSON.stringify(args.chat_log) : null,
+            details: {
+                kind: args.kind,
+                source: 'realm',
+                realm_uid: request.realm.realm_uid,
+                character: args.character,
+                location: args.location,
+                report: args.report,
+            },
+        },
+    });
+    // Only a help case is the submitter's own: a reporter learns nothing about the reported
+    // account's case, not even whether this report opened it or joined it.
+    return { case_id: args.kind === 'help' ? caseId : null };
+}
+// Joins the subject's help or report case that is not closed, or opens a case; then appends the
+// submission. Shared by the realm RPC and the Battle.net client's reports (social/graph.js
+// report()), so both write the same shapes. The caller has locked the account rows (ADR 0003):
+// the subject's row serializes its open slot. Returns the case ID.
+//
+// `opening` holds the columns of a new case (game_account_id, realm_uid, character_id,
+// character_name, summary), `opened` the details of its `opened` change, and `submission` the
+// submission event (account_id, request_id, body, attachment, details); the change carries the
+// submission's account_id and request_id.
+async function file(service, transaction, { category, subject, at, opening, opened, submission }) {
     let caseId = null;
-    if (args.kind === 'help' || args.kind === 'report') {
-        const open = await lockOpenCase(service, transaction, args.kind, subject);
+    if (category === 'help' || category === 'report') {
+        const open = await lockOpenCase(service, transaction, category, subject);
         if (open) {
             caseId = open.id;
             // A player's submission to an answered case sets it to open (bgs#29).
@@ -380,45 +425,32 @@ async function submit(service, request, policy, transaction) {
             VALUES ($category, 'open', $account_id, $game_account_id, $realm_uid, $character_id,
                 $character_name, 'game', $summary, 1, $at, $at)`,
             {
-                category: args.kind,
+                category,
                 account_id: subject,
-                game_account_id: game,
-                realm_uid: request.realm.realm_uid,
-                character_id: character.id,
-                character_name: character.name,
-                summary: opening(args),
+                game_account_id: opening.game_account_id,
+                realm_uid: opening.realm_uid,
+                character_id: opening.character_id,
+                character_name: opening.character_name,
+                summary: opening.summary,
                 at,
             },
         );
         await appendEvent(service, transaction, {
             case_id: caseId,
             kind: 'change',
-            account_id: accountId,
-            request_id: request.request_id,
-            details: changeDetails(request, 'opened', { kind: args.kind }),
+            account_id: submission.account_id,
+            request_id: submission.request_id,
+            details: opened,
             created_at: at,
         });
     }
     await appendEvent(service, transaction, {
         case_id: caseId,
         kind: 'submission',
-        account_id: accountId,
-        request_id: request.request_id,
-        body: args.text,
-        attachment: args.chat_log.length ? JSON.stringify(args.chat_log) : null,
-        details: {
-            kind: args.kind,
-            source: 'realm',
-            realm_uid: request.realm.realm_uid,
-            character: args.character,
-            location: args.location,
-            report: args.report,
-        },
+        ...submission,
         created_at: at,
     });
-    // Only a help case is the submitter's own: a reporter learns nothing about the reported
-    // account's case, not even whether this report opened it or joined it.
-    return { case_id: args.kind === 'help' ? caseId : null };
+    return caseId;
 }
 async function close(service, request, policy, transaction) {
     const accountId = policy.account_id,
@@ -686,4 +718,10 @@ module.exports = {
     busy,
     summary,
     opening,
+    // Shared with the Battle.net client's reports (social/graph.js report(), bgs#31).
+    control,
+    count,
+    file,
+    reportSummary,
+    stamp,
 };
