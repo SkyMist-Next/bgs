@@ -738,6 +738,63 @@ retries. This is MariaDB syntax; the statements do not run on MySQL. Dropped and
 in at most one log line a minute, without account or address. History is
 therefore best effort under load.
 
+### Support cases
+
+`20261214000002-support-cases.js` adds `support_cases` and its timeline,
+`support_case_events` (SkyMist-Next/bgs#29), and the capability `case-schema: 1`.
+It creates no rows, and nothing reads or writes the tables yet. BGS will write
+what players do and the system jobs, `admin` what staff do.
+
+`support_cases` holds one row per case:
+
+- `category`: `help`, `report`, `bug`, `suggestion`, `appeal` or `other`.
+- `state`: `open` (waiting for staff), `answered` (waiting for the player) or
+  `closed`. A closed case has `closed_at` and an `outcome` (`resolved`,
+  `no-action`, `duplicate` or `withdrawn`); a case that is not closed has
+  neither.
+- `account_id`: the account the case is about, which is the requester for `help`
+  and the reported player for `report`.
+- `channel`: `game` when a player submitted it through a realm or the Battle.net
+  client, `staff` when a staff member opened it on a player's behalf, with
+  `contact` as the contact reference.
+- `escalation`: the lowest role level that may take the case (1 Support, 2 GM,
+  3 Senior GM). `assigned_to` is a `staff_members.id` or NULL.
+- `content_deleted_at`: when retention removed the timeline's content.
+
+`open_slot` is a stored generated column under a unique key. It is
+`help:<account_id>` or `report:<account_id>` while a help or report case is not
+closed, and NULL otherwise, so the database refuses a second help case or a
+second report case that is not closed for one account, whichever service writes
+it. Other categories are not limited. The refusal is `ER_DUP_ENTRY` (1062) on
+key `support_cases_open_slot`, for an INSERT, a reopen or a category change. A
+transaction that tries to take a slot another transaction has just taken waits
+for it, up to `innodb_lock_wait_timeout`: it gets 1062 when the other commits
+and takes the slot when the other rolls back. Only the statement fails, but a
+plain read in the same transaction may still miss the other case, because its
+snapshot is older; find it with a locking read (`FOR UPDATE`).
+
+`support_case_events` is the timeline, one row per event:
+
+- `kind`: `submission` (what a player sent), `reply` (staff to the player),
+  `note` (staff only), `change` (opened, taken, assigned, released, escalated,
+  closed, reopened, withdrawn, resolved, expired; named in `details.change`) or
+  `survey`.
+- `author`: `player`, `staff` or `system`. `account_id` is the player who sent
+  it, which for a report is the reporter, not the case's account.
+  `staff_member_id` is the staff member.
+- `attachment`: the submitted chat log as JSON. `delivered_at`: when a realm
+  reported that it showed a reply to the player.
+
+Every writer, BGS and `admin`, follows these rules:
+
+- Lock the case row `FOR UPDATE` before changing the case or appending an
+  event. Account rows are locked before case rows (ADR 0003).
+- Every change sets `updated_at` and appends an event in the same transaction.
+- A player's submission to an `answered` case sets it to `open`; a staff reply
+  sets `open` to `answered`.
+- Retention sets `body` and `attachment` to NULL and stamps
+  `content_deleted_at`. The case row and `details` stay.
+
 ## Operator realm directory
 
 Realm discovery, listing, and joining read `BGS_REALM_DATABASE.realmlist`
