@@ -135,12 +135,14 @@ async function lockWaiting(db, timeout = 4000) {
     assert.fail('no transaction waited for a lock');
 }
 
-// Holds the job inside its transaction after the statement matching `pattern` until released.
+// Holds the job inside its transaction after the statement matching `pattern` until released, or
+// for 8 s at most, so a failing test cannot leave a pooled connection held and the pool unclosable.
 function gate(sequelize, pattern) {
     const query = sequelize.query.bind(sequelize);
     let release;
     const released = new Promise((resolve) => {
         release = resolve;
+        setTimeout(resolve, 8000).unref();
     });
     let reached;
     const arrived = new Promise((resolve) => {
@@ -639,5 +641,6 @@ test('MariaDB: the jobs log counts only, never content', mariadb, async (t) => {
     await failing.close();
     assert.equal(logs[2].message, 'Support case job failed');
     assert.equal(logs[2].code, 'ER_BAD_FIELD_ERROR');
+    assert.equal(logs[2].job, 'expiry');
     assert.doesNotMatch(JSON.stringify(logs), SECRET);
 });

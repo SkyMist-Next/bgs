@@ -164,11 +164,24 @@ class CaseJobs {
         });
     }
 
-    // Both jobs, one after the other. Each is single-flight per process.
+    // Both jobs, one after the other, each logged on its own: a failing expiry does not hold up
+    // retention. Counts only, and a failure's class and code; never case content.
     async run() {
-        const expired = await this.expire();
-        const deleted = await this.deleteContent();
-        return { expired, deleted };
+        const result = { expired: 0, deleted: 0 };
+        for (const [name, key, start, message, field] of [
+            ['expiry', 'expired', () => this.expire(), 'Support cases expired', 'expired'],
+            ['retention', 'deleted', () => this.deleteContent(), 'Support case content deleted', 'cases'],
+        ]) {
+            try {
+                result[key] = await start();
+                if (result[key]) {
+                    this.logger?.info?.(message, { [field]: result[key] });
+                }
+            } catch (error) {
+                this.logger?.error?.('Support case job failed', { job: name, ...failureDetail(error) });
+            }
+        }
+        return result;
     }
 
     single(name, days, job) {
@@ -354,17 +367,8 @@ class CaseJobs {
         };
         const run = () => {
             this.run()
-                .then(
-                    ({ expired, deleted }) => {
-                        if (expired) {
-                            this.logger?.info?.('Support cases expired', { expired });
-                        }
-                        if (deleted) {
-                            this.logger?.info?.('Support case content deleted', { cases: deleted });
-                        }
-                    },
-                    (error) =>
-                        this.logger?.error?.('Support case job failed', failureDetail(error)),
+                .catch((error) =>
+                    this.logger?.error?.('Support case job failed', failureDetail(error)),
                 )
                 .finally(() => {
                     if (!this.stopped) {
