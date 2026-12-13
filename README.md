@@ -743,7 +743,8 @@ therefore best effort under load.
 `20261214000002-support-cases.js` adds `support_cases` and its timeline,
 `support_case_events` (SkyMist-Next/bgs#29), and the capability `case-schema: 1`.
 It creates no rows. BGS writes what players do (the realm RPC's support
-operations, see "Support operations" under "Worldserver service API") and the
+operations, see "Support operations" under "Worldserver service API"; the
+Battle.net client's reports, see "Battle.net client reports" there) and the
 system jobs, `admin` what staff do.
 
 `support_cases` holds one row per case:
@@ -1020,6 +1021,66 @@ row. `support.status` is a read and locks no support row. `admin` locks the
 account row and then the case row for a reopen, and only the case row for
 other changes, so neither side waits on the other in the opposite order.
 Other operations' transactions are unchanged.
+
+### Battle.net client reports
+
+A typed report from the Battle.net client (`ReportService.SubmitReport`: spam,
+harassment, real-life threat, inappropriate BattleTag, hacking, botting) is
+stored in `social_reports` as before and, in the same transaction, becomes a
+submission to the reported account's report case (SkyMist-Next/bgs#31). It
+joins that account's report case that is not closed (`answered` becomes
+`open`) or opens one, with the code `support.submit` uses (`file()` in
+`realm/support.js`), so both write the same shapes. Rows written to
+`social_reports` before this change are not imported.
+
+- **Target.** The client names a game account by its 32-bit handle. The case is
+  about that game account's Battle.net account (`account_id`); a new case has
+  `game_account_id` that game account, `realm_uid` `''`, no character
+  (`character_id` and `character_name` NULL), `channel` `game` and
+  `escalation` 1. A report about the reporter's own account is refused as
+  before (0x7).
+- **Events.** A case the report opens gets a `change` `opened` with `details`
+  `{change: "opened", kind: "report", source: "bnet"}`, then the `submission`.
+  Both have `author` `player`, `account_id` the reporter and `request_id` the
+  report's operation ID (the retry key `social_mutations` journals). The
+  submission's `body` is the note (`''` without one); its `attachment` is the
+  reported text that a harassment or real-life threat report quotes, as a
+  one-line chat log `[{"at": null, "text": ...}]`, or NULL; its `details` are
+  `{kind: "report", source: "bnet", report: {reason, target: {game_account_id,
+  battle_tag}, spam_source}}`. `reason` is `spam`, `harassment`,
+  `real_life_threat`, `inappropriate_battle_tag`, `hacking` or `botting`;
+  `battle_tag` is the reported account's BattleTag as stored when the report
+  was made; `spam_source`, for spam reports only, is `other`, `friend_invite`,
+  `whisper` or `chat`. The BattleTag an inappropriate-BattleTag report quotes
+  stays in `social_reports.details` only.
+- **Summary** of a new case: the first line of the note, cut to 160
+  characters; without a note `<reason>: <reported BattleTag>`, cut the same way.
+- **Text.** The note, the quoted text and the quoted BattleTag hold no C0
+  control character other than tab, line feed and carriage return, and no DEL.
+  Such a report is refused with 0xafcb before any SQL, as a NUL already was.
+  The sizes are unchanged (4096 bytes each and serialized).
+- **Limit.** 20 reports in a rolling 24 hours per reporting Battle.net account,
+  one count for both paths: `social_reports` rows plus report submissions with
+  `source` `realm`. A client report counts once, by its `social_reports` row.
+  The client is refused with 0xafd0, a realm with `SUPPORT_LIMIT`.
+- **Repeats.** A repeated operation ID returns the first answer and writes
+  nothing (one `social_reports` row, one submission); a changed report under it
+  is refused (0x7).
+- **Answer.** Unchanged and empty. The graph's journaled result names the
+  `social_reports` row only, never the case nor whether the report opened it.
+- **Locks.** As every graph mutation, at `READ COMMITTED`: the reporter's and
+  the reported account's rows, one at a time in ascending ID order, then the
+  case row (ADR 0003, bgs#29). The reported account's row serializes its open
+  slot against realm reports and `admin`'s reopen.
+- **Failures.** Any failure, the case write's included, rolls the whole report
+  back: the `social_reports` row, the case, its events, the receipt and the
+  outbox event. The client is answered as for any failed report: a social
+  refusal by its status, anything else (a SQL error, a deadlock 1213, a failed
+  Galera certification) with 0x1 (`ERROR_INTERNAL`). Nothing is journaled, so
+  the same operation ID runs again. The log line of such a failure carries the
+  error class and code only (`Report not stored`, for example
+  `SequelizeDatabaseError`, `ER_LOCK_DEADLOCK`, 1213): Sequelize keeps the failed
+  statement's bound parameters on the error, and they can hold the note.
 
 ## Cataclysm 15595
 
