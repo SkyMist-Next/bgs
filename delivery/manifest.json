@@ -10,7 +10,8 @@
     "journal-context-schema": 1,
     "sanction-schema": 1,
     "login-history-schema": 1,
-    "support-list-indexes": 1
+    "support-list-indexes": 1,
+    "case-schema": 1
   },
   "requires": {
     "operator": {
@@ -39,6 +40,7 @@
     "20261213000002-support-sanctions.js",
     "20261213000003-account-logins.js",
     "20261214000000-support-list-indexes.js",
-    "20261214000001-sanction-import.js"
+    "20261214000001-sanction-import.js",
+    "20261214000002-support-cases.js"
   ]
 }
