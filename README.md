@@ -913,10 +913,16 @@ target: {character_id, character_name, game_account_id}}` with `reason` one of
 100 entries of `{at, text}` (`at` 32-bit unsigned seconds or `null`, `text` at
 most 512 bytes). A survey has at most 15 items (`id` 32-bit unsigned, `rank` 0
 to 255) and comments of at most 1000 bytes; `main` is 32-bit unsigned. Strings
-must be well-formed Unicode (no lone surrogate). Only the envelope stays a
+must be well-formed Unicode (no lone surrogate). The submission `text`, each
+chat log `text` and each survey comment hold no C0 control character other than
+tab, line feed and carriage return, and no DEL, as `admin` requires of staff
+text; a realm strips them before it submits. Only the envelope stays a
 protocol error, dropped without a reply; arguments of any other shape or size
 are answered `INVALID_SUBMISSION`, before any SQL, so the realm can tell the
-player. A message is still limited to 256 KiB as a whole.
+player. A message is still limited to 256 KiB as a whole. A maximal valid
+submission stays well under it: about 120 KB encoded, since the characters a
+text may hold escape to at most two JSON bytes per byte (`"`, `\`, tab and line
+breaks); with control characters (six bytes each) it would not.
 
 **Refusals**, each `rejected` and not retryable unless stated, none journaled
 (a retry runs again):

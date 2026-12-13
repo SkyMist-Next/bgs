@@ -71,12 +71,25 @@ function exact(value, keys) {
         invalid();
     }
 }
+// A C0 control character other than tab, line feed and carriage return, or DEL: refused in a
+// player's text, as admin refuses it in staff text (contracts.case_text). It also bounds the
+// encoded request: the characters left escape to at most two bytes in JSON.
+function control(value) {
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
 function text(value, bytes, empty = true) {
     if (
         typeof value !== 'string' ||
         !value.isWellFormed() ||
         Buffer.byteLength(value) > bytes ||
-        (!empty && value === '')
+        (!empty && value === '') ||
+        control(value)
     ) {
         invalid();
     }
