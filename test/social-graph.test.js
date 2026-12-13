@@ -662,17 +662,25 @@ test('durable and session block races share the parent lock across licenses and 
 });
 
 test('reporter identity is supplied by the authenticated adapter, reports are private and rate/size limited', async (t) => {
-    const { graph, models } = await setup(t, { limits: { reportsPerDay: 1 } });
+    const { graph, models, filings } = await setup(t, { limits: { reportsPerDay: 1 } });
     const input = {
         actorId: A,
         targetId: B,
         operationId: 'report',
         reason: 'spam',
         details: 'message context',
+        gameAccountId: '9',
         reporterId: C,
     };
     const result = await graph.report(input);
     assert.equal(result.reportId, '9007199254740993');
+    // The same report is a submission to B's report case (bgs#31); the answer names no case.
+    assert.deepEqual(Object.keys(result).sort(), ['changed', 'reportId', 'revisions']);
+    assert.equal(filings.length, 1);
+    assert.equal(filings[0].subject, B);
+    assert.equal(filings[0].submission.account_id, A);
+    assert.equal(filings[0].submission.request_id, 'report');
+    assert.equal(filings[0].opening.summary, `spam: Player#${B}`);
     assert.equal(
         (
             await models.SocialReport.findOne({
@@ -695,6 +703,26 @@ test('reporter identity is supplied by the authenticated adapter, reports are pr
         graph.report({ ...input, reason: '' }),
         error('INVALID_REPORT'),
     );
+    // A case's text holds no control character other than tab and line breaks.
+    for (const text of ['a\u0007b', 'a\u007fb', 'a\0b']) {
+        await assert.rejects(
+            graph.report({ ...input, operationId: 'control', note: text }),
+            error('INVALID_REPORT'),
+        );
+        await assert.rejects(
+            graph.report({ ...input, operationId: 'control', quoted: text }),
+            error('INVALID_REPORT'),
+        );
+    }
+    await assert.rejects(
+        graph.report({ ...input, operationId: 'source', spamSource: 'mail' }),
+        error('INVALID_REPORT'),
+    );
+    await assert.rejects(
+        graph.report({ ...input, operationId: 'game', gameAccountId: undefined }),
+        error('INVALID_ID'),
+    );
+    assert.equal(filings.length, 1);
     assert.equal((await graph.snapshot(B)).revision, '0');
     assert.equal(
         JSON.stringify(await graph.pendingOutbox()).includes('message context'),

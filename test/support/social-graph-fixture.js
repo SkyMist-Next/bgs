@@ -216,7 +216,24 @@ function fixture(options = {}) {
             release();
         }
     };
-    const graph = new SocialGraph({ sequelize, Account, models, ...options });
+    // The support case store (bgs#31) is SQL only; support-reports-sql.test.js covers it against
+    // MariaDB. Here it counts the reporter's social_reports and records each filing.
+    const filings = [];
+    const cases = {
+        count: (transaction, accountId, at) =>
+            models.SocialReport.count({
+                where: {
+                    reporterId: accountId,
+                    createdAt: { [Op.gte]: new Date(at.getTime() - 86400000) },
+                },
+                transaction,
+            }),
+        file: async (transaction, filing) => {
+            filings.push(structuredClone(filing));
+            return '1';
+        },
+    };
+    const graph = new SocialGraph({ sequelize, Account, models, cases, ...options });
     return {
         graph,
         sequelize,
@@ -225,6 +242,7 @@ function fixture(options = {}) {
         tables,
         lockTrace,
         queries,
+        filings,
         failOutbox: (value) => {
             failOutbox = value;
         },

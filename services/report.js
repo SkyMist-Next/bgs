@@ -3,7 +3,9 @@
 const Service = require('./service');
 const wire = require('../social/wire');
 const friends = require('../social/friends-wire');
-const { registerSocialHandlers } = require('../social/errors');
+const { registerSocialHandlers, socialStatus } = require('../social/errors');
+const { control } = require('../realm/support');
+const { failureDetail } = require('../utils/failure-detail');
 
 const TYPES = Object.freeze({
     spamReport: 'spam',
@@ -13,6 +15,23 @@ const TYPES = Object.freeze({
     hackingReport: 'hacking',
     bottingReport: 'botting',
 });
+// SpamReport.SpamSource, as the case's details name it.
+const SPAM_SOURCES = Object.freeze({
+    1: 'other',
+    2: 'friend_invite',
+    3: 'whisper',
+    4: 'chat',
+});
+
+// A failed report is answered as before (a social failure by its status, anything else 0x1, and
+// logged), but a SQL error is logged by its class and code only: Sequelize keeps the failed
+// statement's bound parameters on the error, and they can hold the note or the quoted text.
+function withoutText(error) {
+    if (socialStatus(error, 'report') !== undefined) {
+        return error;
+    }
+    return Object.assign(new Error('Report not stored'), failureDetail(error));
+}
 
 class ReportService extends Service {
     constructor({ logger, models, runtime }) {
@@ -94,13 +113,15 @@ class ReportService extends Service {
             }
             details.source = value.source || 1;
         }
+        // The note and the quoted text become a support case's content (bgs#31): like a realm's
+        // submission text, they hold no control character other than tab and line breaks.
         for (const text of [details.note, details.text, details.battleTag].filter(
             (value) => value !== undefined,
         )) {
             if (
                 typeof text !== 'string' ||
         !text.isWellFormed() ||
-        text.includes('\0')
+        control(text)
             ) {
                 throw 0xafcb;
             }
@@ -112,13 +133,23 @@ class ReportService extends Service {
         if (Buffer.byteLength(serialized) > 4096) {
             throw 0xafc9;
         }
-        const result = await this.graph.report({
-            actorId: session.accountId,
-            targetId: friends.storedId(target.accountId),
-            operationId: session.operationId(),
-            reason: TYPES[key],
-            details: serialized,
-        });
+        let result;
+        try {
+            result = await this.graph.report({
+                actorId: session.accountId,
+                targetId: friends.storedId(target.accountId),
+                operationId: session.operationId(),
+                reason: TYPES[key],
+                details: serialized,
+                gameAccountId: details.gameAccountId,
+                note: details.note,
+                quoted: details.text ?? null,
+                spamSource:
+                    key === 'spamReport' ? SPAM_SOURCES[details.source] : null,
+            });
+        } catch (error) {
+            throw withoutText(error);
+        }
         friends.reconcile(this.runtime, result, context);
         return 0;
     }
