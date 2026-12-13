@@ -205,6 +205,14 @@ const iso = (column) =>
 const summary = (value) =>
     [...value.split(/\r\n|\r|\n/, 1)[0]].slice(0, SUMMARY_CHARACTERS).join('');
 
+// A report without text is summarized by its reason and the reported character (bgs#30).
+const opening = (args) =>
+    args.kind === 'report' && args.text === ''
+        ? [...`${args.report.reason}: ${args.report.target.character_name}`]
+            .slice(0, SUMMARY_CHARACTERS)
+            .join('')
+        : summary(args.text);
+
 // Every ORDER BY names the qualified column: a result column with the same name, such as
 // CAST(id AS CHAR) AS id, would hide it and sort as text.
 function select(service, transaction, sql, bind) {
@@ -378,7 +386,7 @@ async function submit(service, request, policy, transaction) {
                 realm_uid: request.realm.realm_uid,
                 character_id: character.id,
                 character_name: character.name,
-                summary: summary(args.text),
+                summary: opening(args),
                 at,
             },
         );
@@ -679,4 +687,5 @@ module.exports = {
     present,
     busy,
     summary,
+    opening,
 };

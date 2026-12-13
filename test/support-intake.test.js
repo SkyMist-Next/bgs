@@ -277,6 +277,19 @@ test('a summary is the first line of the text, cut to 160 characters', () => {
     assert.equal(support.summary('😀'.repeat(200)), '😀'.repeat(160));
 });
 
+test('a report without text is summarized by its reason and the reported character', () => {
+    assert.equal(support.opening(report()), 'spam: Spammer');
+    assert.equal(support.opening(report({ text: 'first\nsecond' })), 'first');
+    assert.equal(support.opening(submission({ text: 'help\nme' })), 'help');
+    const long = report();
+    long.report = {
+        reason: 'inappropriate_battle_tag',
+        target: { character_id: '7', character_name: '😀'.repeat(200), game_account_id: '42' },
+    };
+    // Longer than any valid name, to show the cut: 160 characters.
+    assert.equal(support.opening(long), 'inappropriate_battle_tag: ' + '😀'.repeat(134));
+});
+
 test('a deadlock, or the open slot taken by another writer, is answered retryable', () => {
     const sequelizeError = (errno, sqlMessage = '') => ({ original: { errno, sqlMessage } });
     assert.equal(support.busy(sequelizeError(1213)), true);

@@ -958,7 +958,8 @@ RPC's `request_id`. Every change sets the case's `updated_at`.
 
 A new case has `channel` `game`, `escalation` 1, no assignee, `realm_uid` the
 calling realm and `summary` the first line of the opening text, cut to 160
-characters. A help, bug or suggestion case has the caller's game account and
+characters; a report without text gets `<reason>: <target character name>`,
+cut the same way. A help, bug or suggestion case has the caller's game account and
 submitting character; a report case has the reported game account and
 character. A `submission` stores the text in `body` and a non-empty chat log in
 `attachment` (the JSON array as sent). A `support.delivered` for another
