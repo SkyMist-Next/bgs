@@ -742,8 +742,9 @@ therefore best effort under load.
 
 `20261214000002-support-cases.js` adds `support_cases` and its timeline,
 `support_case_events` (SkyMist-Next/bgs#29), and the capability `case-schema: 1`.
-It creates no rows, and nothing reads or writes the tables yet. BGS will write
-what players do and the system jobs, `admin` what staff do.
+It creates no rows. BGS writes what players do (the realm RPC's support
+operations, see "Support operations" under "Worldserver service API") and the
+system jobs, `admin` what staff do.
 
 `support_cases` holds one row per case:
 
@@ -881,6 +882,130 @@ acknowledged acquisition, completes reservation recovery, then confirms permissi
 and SQL ownership before admission. Periodic checks revoke native readiness on
 ownership loss. Existing legacy LoginDatabase users, heartbeat/HTTP readiness and
 gameplay save integration still prevent full operator-runtime acceptance.
+
+### Support operations
+
+Six realm RPC operations forward what a player submits and show the player
+their case (SkyMist-Next/bgs#30). The realm stores nothing. Each needs an open
+session (`game_account_id` is not `0`) and runs in the journaled transaction,
+so a repeated request ID returns the first answer and writes nothing, and a
+changed payload under the same ID is `IDEMPOTENCY_CONFLICT`. The account is the
+calling game account's Battle.net account, resolved as for every operation.
+IDs are decimal strings, times ISO-8601 UTC strings.
+
+| Operation | Arguments | Result |
+| --- | --- | --- |
+| `support.submit` | `kind`, `character`, `text`, `location`, `report`, `chat_log` | `{case_id}`: the help case's ID, `null` for every other kind |
+| `support.status` | `{}` | `{case, oldest_open_at}` |
+| `support.withdraw` | `{}` | `{case_id}` |
+| `support.resolve` | `{}` | `{case_id}` |
+| `support.survey` | `{answers: {main, items: [{id, rank, comment}], comment}}` | `{recorded}` |
+| `support.delivered` | `{event_id}` | `{}` |
+
+**Arguments.** `kind` is `help`, `bug`, `suggestion` or `report`; `character`
+is `{id, name}` (an unsigned 64-bit ID, a name of 1 to 48 characters); `text`
+is at most 8000 bytes of UTF-8, empty only for a report; `location` is `null`
+or `{map, x, y, z}` (`map` a 32-bit unsigned integer, the coordinates finite
+numbers); `report` is `null` unless `kind` is `report`, and then `{reason,
+target: {character_id, character_name, game_account_id}}` with `reason` one of
+`spam`, `harassment`, `real_life_threat`, `inappropriate_name`,
+`inappropriate_battle_tag`, `hacking`, `botting`, `other`; `chat_log` is at most
+100 entries of `{at, text}` (`at` 32-bit unsigned seconds or `null`, `text` at
+most 512 bytes). A survey has at most 15 items (`id` 32-bit unsigned, `rank` 0
+to 255) and comments of at most 1000 bytes; `main` is 32-bit unsigned. Strings
+must be well-formed Unicode (no lone surrogate). Only the envelope stays a
+protocol error, dropped without a reply; arguments of any other shape or size
+are answered `INVALID_SUBMISSION`, before any SQL, so the realm can tell the
+player. A message is still limited to 256 KiB as a whole.
+
+**Refusals**, each `rejected` and not retryable unless stated, none journaled
+(a retry runs again):
+
+- `INVALID_SUBMISSION`: the arguments, or a report about the submitter's own
+  Battle.net account (any of its game accounts).
+- `TARGET_UNKNOWN`: a report naming a game account that does not exist.
+- `SUPPORT_LIMIT`: per submitting Battle.net account, `help` 10 in a rolling
+  hour; `bug` and `suggestion` together 10 in a rolling 24 hours; `report` 20
+  in a rolling 24 hours, counting the Battle.net client's reports
+  (`social_reports`) with the realms'. A submission that joins a case counts.
+  A submission exactly one window old still counts.
+- `NO_OPEN_CASE`: `support.withdraw` or `support.resolve` without a help case
+  that is not closed. `NO_REPLY`: `support.resolve` on an `open` case.
+- `SUPPORT_BUSY`, retryable: InnoDB chose the transaction as a deadlock victim
+  (1213, also how Galera reports a failed certification), or another writer took
+  the open slot without locking the account row (1062). Nothing was written;
+  retrying under the same request ID runs again and finds the case.
+
+**What each writes.** Every event has `author` `player`, `account_id` the
+submitting account (for a report the reporter, not the case's account) and the
+RPC's `request_id`. Every change sets the case's `updated_at`.
+
+| Operation | Case row | Events |
+| --- | --- | --- |
+| `support.submit` `help` | joins the account's help case that is not closed (`answered` becomes `open`), or opens one | when opening, `change` `opened`; then `submission` |
+| `support.submit` `report` | joins the reported account's report case that is not closed, or opens one about it | the same |
+| `support.submit` `bug`, `suggestion` | always opens a case of that category | the same |
+| `support.withdraw` | the help case that is not closed: `closed`, outcome `withdrawn` | `change` `withdrawn` |
+| `support.resolve` | the `answered` help case: `closed`, outcome `resolved` | `change` `resolved` |
+| `support.survey` | the most recently closed help case, if it closed within the last 24 hours (inclusive) and has no survey since that close; else nothing and `recorded: false` | `survey` |
+| `support.delivered` | nothing | stamps `delivered_at` on the reply, if it is a `reply` of a case of the caller's account and not stamped yet |
+
+A new case has `channel` `game`, `escalation` 1, no assignee, `realm_uid` the
+calling realm and `summary` the first line of the opening text, cut to 160
+characters. A help, bug or suggestion case has the caller's game account and
+submitting character; a report case has the reported game account and
+character. A `submission` stores the text in `body` and a non-empty chat log in
+`attachment` (the JSON array as sent). A `support.delivered` for another
+account's event, a note or an unknown ID answers `{}` as well and changes
+nothing.
+
+`details` of each event:
+
+- `submission`: `{kind, source: "realm", realm_uid, character, location,
+  report}`, the arguments as sent.
+- `change` `opened`: `{change: "opened", kind, source: "realm", realm_uid}`.
+- `change` `withdrawn`: `{change: "withdrawn", previous_state, source:
+  "realm", realm_uid}`, `previous_state` being `open` or `answered`.
+- `change` `resolved`: `{change: "resolved", source: "realm", realm_uid}`.
+- `survey`: `{main, items: [{id, rank}], source: "realm", realm_uid}`. The
+  player's comments are content: the overall comment is the event's `body` and
+  the item comments the `attachment` (`[{id, comment}]`, items with a comment
+  only), so retention removes them and keeps the ranks.
+
+**Status.** `case` is the account's help case that is not closed, or `null`:
+`{case_id, state, text, opened_at, updated_at, assigned, escalation, reply}`.
+`text` is the player's latest submission in the case (by event ID); `assigned`
+whether a staff member holds it; `reply` the latest staff `reply` when the case
+is `answered` (`{event_id, text, created_at, delivered}`), else `null`. Notes
+are never shown, nor another account's case, nor a report case (the reported
+player has none to see). `oldest_open_at` is the oldest `updated_at` among
+`open` help cases of all accounts (the queue's order), or `null`.
+
+**Text.** A submission's text, chat log, character names and survey comments
+are personal data. They are stored only in the case tables and sent to MariaDB
+as bound parameters, so the SQL trace (`BGS_SQL_LOG_FILE`) shows the statements
+without them; no BGS log line carries them (Sequelize's own debug output,
+enabled only with `DEBUG=sequelize:*`, prints parameters). The journal (`realm_rpc_outcomes`)
+keeps the request fingerprint and the result, which carries no text: the
+submitting operations answer IDs and flags only, and `support.status` journals
+the IDs of the events it shows (`text_event_id`, `reply.event_id`) and reads
+their text from the timeline on each answer, the first and every repeat. After
+retention removed a text, it reads as empty.
+
+**Locks and isolation.** These transactions run at `READ COMMITTED`, so the
+counts and lookups made after the account lock see everything committed before
+it (a `REPEATABLE READ` snapshot taken earlier in the transaction could miss a
+submission and let a limit be passed). After the journal and session rows, as
+every transactional operation, a submission locks the Battle.net account rows
+it involves (the submitter's, which serializes its limit, and for a report the
+reported account's, which serializes its open slot), one at a time in ascending
+ID order, then the case row (ADR 0003, bgs#29). `support.withdraw` and
+`support.resolve` free the slot and lock the account row first too.
+`support.survey` and `support.delivered` take no slot and lock only the case
+row. `support.status` is a read and locks no support row. `admin` locks the
+account row and then the case row for a reopen, and only the case row for
+other changes, so neither side waits on the other in the opposite order.
+Other operations' transactions are unchanged.
 
 ## Cataclysm 15595
 
