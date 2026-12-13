@@ -771,7 +771,12 @@ transaction that tries to take a slot another transaction has just taken waits
 for it, up to `innodb_lock_wait_timeout`: it gets 1062 when the other commits
 and takes the slot when the other rolls back. Only the statement fails, but a
 plain read in the same transaction may still miss the other case, because its
-snapshot is older; find it with a locking read (`FOR UPDATE`).
+snapshot is older; find it with a locking read (`FOR UPDATE`). A writer also
+has to expect `ER_LOCK_DEADLOCK` (1213), which rolls back the whole
+transaction: InnoDB returns it to one of the waiters when three transactions
+race for one slot and the first rolls back, and on Galera a slot taken at the
+same time on another node is expected to surface as 1213 at commit rather than
+as 1062.
 
 `support_case_events` is the timeline, one row per event:
 

@@ -94,6 +94,7 @@ const mariadb = { skip: !process.env.BGS_SOCIAL_TEST_PORT, timeout: 30000 };
 const ER_DUP_ENTRY = 1062;
 const ER_NO_REFERENCED_ROW_2 = 1452;
 const ER_LOCK_WAIT_TIMEOUT = 1205;
+const ER_LOCK_DEADLOCK = 1213;
 const ER_GENERATED_COLUMN = 1906; // ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
 const ER_CONSTRAINT_FAILED = 4025;
 const AT = '2026-12-13 10:00:00.000';
@@ -605,3 +606,36 @@ test('the loser waits no longer than innodb_lock_wait_timeout', mariadb, async (
     assert.ok(outcome.waited >= 1000, `waited ${outcome.waited} ms`);
     await winner.commit();
 });
+
+test(
+    'with two waiters and a winner that rolls back, one waiter gets ER_LOCK_DEADLOCK',
+    mariadb,
+    async (t) => {
+        const { connect } = await migrated(t);
+        const winner = await connect(),
+            poller = await connect();
+        const waiters = [await connect(), await connect()];
+        await winner.beginTransaction();
+        await insertCase(winner, { account_id: 7 });
+        const outcomes = [];
+        for (const waiter of waiters) {
+            const [[{ thread }]] = await waiter.query('SELECT CONNECTION_ID() AS thread');
+            await waiter.beginTransaction();
+            outcomes.push(
+                insertCase(waiter, { account_id: 7 }).then(
+                    () => 'inserted',
+                    (error) => error.errno,
+                ),
+            );
+            assert.equal(await lockWait(poller, thread), 'S support_cases_open_slot');
+        }
+        await winner.rollback();
+        const results = await Promise.all(outcomes);
+        t.diagnostic(`waiters: ${results.join(', ')}`);
+        // Both waiters held a shared lock on the entry; both then need it exclusively.
+        assert.deepEqual([...results].sort(), [ER_LOCK_DEADLOCK, 'inserted'].sort());
+        await Promise.all(waiters.map((waiter) => waiter.commit()));
+        const [rows] = await winner.query('SELECT open_slot FROM support_cases');
+        assert.deepEqual(rows, [{ open_slot: 'help:7' }]);
+    },
+);
