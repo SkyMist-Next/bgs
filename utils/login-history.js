@@ -43,18 +43,25 @@ const SELECT_EXPIRED = `SET STATEMENT max_statement_time=${SELECT_DEADLINE_S} FO
 const DELETE_IDS = `SET STATEMENT max_statement_time=${DELETE_DEADLINE_S} FOR
     DELETE FROM account_logins WHERE id IN (?)`;
 
-// LOGIN_HISTORY_DAYS: unset or empty means 90; 0 turns writing and pruning off.
-// Anything else that is not a whole number of days up to MAX_DAYS also turns
-// both off, so a typo never keeps addresses longer than the operator meant.
-function retentionDays(value) {
+// A setting in whole days: unset or empty means the default; 0 turns the feature
+// off. Anything else that is not a whole number of days up to MAX_DAYS is invalid
+// and also turns it off (the caller logs it once at startup).
+function daySetting(value, defaultDays) {
     if (value === undefined || value === null || value === '') {
-        return { days: DEFAULT_DAYS, valid: true };
+        return { days: defaultDays, valid: true };
     }
     const text = String(value);
     if (!/^[0-9]{1,5}$/.test(text) || Number(text) > MAX_DAYS) {
         return { days: 0, valid: false };
     }
     return { days: Number(text), valid: true };
+}
+
+// LOGIN_HISTORY_DAYS: unset or empty means 90; 0 turns writing and pruning off.
+// An invalid value also turns both off, so a typo never keeps addresses longer
+// than the operator meant.
+function retentionDays(value) {
+    return daySetting(value, DEFAULT_DAYS);
 }
 
 // DATETIME(3) text in UTC; a Date replacement would lose the milliseconds.
@@ -376,7 +383,11 @@ module.exports = {
     LoginHistory,
     recordLogin,
     retentionDays,
+    daySetting,
+    sqlTime,
     poolBusy,
+    deadlock,
+    deadlineExceeded,
     DEFAULT_DAYS,
     MAX_IN_FLIGHT,
     INSERT_TIMEOUT_MS,
