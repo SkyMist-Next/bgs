@@ -24,9 +24,11 @@ class ServiceServer extends BaseServer {
             ? this.factories.receiver(this.service, options)
             : new ServiceReceiver(this.service, options);
         await this.receiver.start();
-        // One worker kind prunes login history; every authentication replica may.
+        // One worker kind prunes login history and runs the case jobs; every authentication
+        // replica may.
         if (this.config.service === 'authentication') {
             dependencies.models?.loginHistory?.startPruning();
+            dependencies.models?.caseJobs?.start();
         }
     }
 
